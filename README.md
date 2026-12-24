@@ -19,6 +19,10 @@ npx skills add <owner>/mem-skill -g -y -s mem-skill
 
 在新项目里对 agent 说「用 mem-skill 初始化项目记忆」即可；agent 会按 SKILL.md 的步骤装工具、写 AGENTS.md、建骨架、跑回归验收。
 
+## 存量项目沉淀记忆
+
+对旧项目说「把 xx 模块总结成记忆」→ agent 按 SKILL.md 的「模块记忆沉淀」工作流：先查旧记忆 → 探索代码（大模块可并行 subagent 分区探索）→ 写专题 md → 补标签 → 重建索引 + 回归验收。subagent 按模块规模决定，小模块 inline 探索即可。
+
 ## 检索原理（简）
 
 - 切块：`##` 标题切块，单块 >1800 字符按行二次切分（「（续N）」），检索命中按父标题合并
