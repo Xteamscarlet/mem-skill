@@ -1,0 +1,508 @@
+# -*- coding: utf-8 -*-
+"""
+项目记忆检索 —— 混合检索（BM25 稀疏打分 + 结构加权 + 别名扩展 + 续块合并）
+
+可移植：不假设目录名、不假设专题文件名。用法见 --help。
+  python mem_search.py "关键词"                    # 自动发现当前项目的 memory 目录
+  python mem_search.py "关键词" --mem D:/x/.workbuddy/memory
+  python mem_search.py --rebuild                   # 重建（逐日日志永不入索引）
+  python mem_search.py --stats
+
+打分（2026-12-24 由「非标准 tf-idf 余弦」改为 BM25）：
+  原版 idf 在查询侧与文档侧各乘一次（等于 idf²），文档范数用 SUM(tf) 开方，
+  长短块归一化不一致、稀有词被过度放大；BM25 的 tf 饱和 + 长度归一化直接修掉这两点。
+  查询侧保留词类权重：a: 精确符号 > w: 整词 > b: bigram > c: 单字。
+  结构加成照旧：标题 ×1.6 / 标签 ×1.25 / 文件名 ×1.15；多关键词首现跨度 ≤300 字再 ×1.12。
+
+自愈：meta 表记 schema 版本 + 标签/别名指纹，任一变化 → 检索时自动全量重建。
+
+续块：超长块二次切出的「（续N）」命中时，父块与全部续块按同标题合并为一个结果，
+     不再出现「单命中续块、上下文残缺」的孤儿命中。
+
+jieba：可选依赖。装了用真分词（长中文串切词补 w: 项），没装回退 bigram 伪分词，
+     零依赖可移植性不变。
+
+@修改记录
+  2026-11-16 | DeepSeek-V4.1-Flash | WorkBuddy | 新建：按 ## 切块 + tf-idf 稀疏向量检索
+  2026-11-16 | DeepSeek-V4.1-Flash | WorkBuddy | 改为可移植：--mem 自动发现、外挂 mem_tags.json、
+                                                   可选索引日志、超长块二次切分、别名外挂
+  2026-11-16 | DeepSeek-V4.1-Flash | WorkBuddy | 去掉 --include-logs 开关：逐日日志永不入索引
+  2026-12-24 | Xing4.1-Preview | DSH | BM25 打分替换非标准余弦；schema/tags 指纹自动重建；
+                                       续块按父标题合并；--file 打分前预过滤；多命中 snippet；
+                                       jieba 可选分词；多关键词邻近加成
+"""
+
+import argparse
+import hashlib
+import json
+import math
+import re
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+# jieba 可选：装了用真分词，没装回退现有伪分词（保持零依赖可移植）
+try:
+    import jieba
+    jieba.setLogLevel(60)
+    HAVE_JIEBA = True
+except Exception:
+    HAVE_JIEBA = False
+
+HERE = Path(__file__).resolve().parent
+LOG_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
+MAX_CHUNK = 1800  # 单块字符上限，超长按行二次切分（行号仍准确）
+DB_OVERRIDE = None  # 由 --db 设置；非空时索引写到该路径
+SCHEMA_VERSION = "3"  # 打分/分词/指纹逻辑变更时 +1；旧库检索时自动重建
+K1, B = 1.5, 0.75  # BM25 参数（tf 饱和 + 长度归一化）
+PROX_SPAN, PROX_BONUS = 300, 1.12  # 多关键词首现跨度 ≤300 字 → 乘性加成
+
+# ---------- 内置标签模板（换成你自己项目的文件→标签映射；也可用 mem_tags.json 覆盖） ----------
+BUILTIN_TAGS = {}
+
+# 内置别名模板（口语 → 记忆里的真实用词/专名；也可用 mem_alias.json 覆盖）
+BUILTIN_ALIAS = {}
+
+RE_SPLIT = re.compile(r"(?m)^(##\s.*)$")
+RE_ASCII = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
+RE_CJK = re.compile(r"[\u4e00-\u9fa5]+")
+RE_CONT = re.compile(r"（续\d+）$")  # 续块标题后缀，检索结果按父标题归并
+
+W_ASCII, W_WORD, W_BIGRAM, W_CHAR, W_ALIAS = 3.0, 2.0, 1.0, 0.3, 0.6
+
+
+def find_mem_dir(explicit=None) -> Path:
+    """定位 memory 目录：显式参数 > cwd 向上找 .workbuddy/memory > 脚本所在项目。"""
+    if explicit:
+        p = Path(explicit).expanduser().resolve()
+        if not p.is_dir():
+            sys.exit(f"目录不存在：{p}")
+        return p
+    env = __import__("os").environ.get("MEM_DIR")
+    if env and Path(env).is_dir():
+        return Path(env).resolve()
+    for base in [Path.cwd(), *Path.cwd().parents]:
+        c = base / ".workbuddy" / "memory"
+        if c.is_dir():
+            return c
+    c = HERE.parent / "memory"
+    if c.is_dir():
+        return c
+    sys.exit("找不到 memory 目录，请用 --mem 指定，例：--mem D:/yourproj/.workbuddy/memory")
+
+
+def load_tags(mem_dir: Path) -> dict:
+    """标签：内置表 + 同目录 mem_tags.json 覆盖；无标签的文件用文件名+首个标题兜底。"""
+    tags = dict(BUILTIN_TAGS)
+    f = HERE / "mem_tags.json"
+    if f.exists():
+        try:
+            ext = json.loads(f.read_text(encoding="utf-8"))
+            tags.update({k: v for k, v in ext.items() if isinstance(v, str)})
+        except Exception as e:
+            print(f"⚠️ mem_tags.json 解析失败，忽略：{e}")
+    for p in mem_dir.glob("*.md"):
+        if p.name in tags:
+            continue
+        stem = p.stem.replace("-", " ").replace("_", " ")
+        head = ""
+        try:
+            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                if line.startswith("## "):
+                    head = line.lstrip("# ").strip()
+                    break
+        except Exception:
+            pass
+        tags[p.name] = f"{stem} {head}"
+    return tags
+
+
+def load_alias() -> dict:
+    """别名：内置表 + 同目录 mem_alias.json 覆盖。"""
+    alias = dict(BUILTIN_ALIAS)
+    f = HERE / "mem_alias.json"
+    if f.exists():
+        try:
+            ext = json.loads(f.read_text(encoding="utf-8"))
+            for k, v in ext.items():
+                if isinstance(v, list):
+                    alias[k] = [str(x) for x in v]
+        except Exception as e:
+            print(f"⚠️ mem_alias.json 解析失败，忽略：{e}")
+    return alias
+
+
+def read_text(p: Path) -> str:
+    for enc in ("utf-8-sig", "utf-8", "gbk"):
+        try:
+            return p.read_text(encoding=enc)
+        except UnicodeDecodeError:
+            continue
+    return p.read_text(encoding="utf-8", errors="replace")
+
+
+def terms_of(text: str) -> dict:
+    """分词：ASCII 标识符 + CJK（jieba 可选整词 + bigram/单字兜底），返回 {term: tf}。
+    @修改记录
+      2026-12-24 | Xing4.1-Preview | DSH | 长中文串（≥4 字）在装了 jieba 时切词补 w: 项；未装回退原逻辑
+    """
+    tf = {}
+
+    def bump(t):
+        tf[t] = tf.get(t, 0) + 1
+
+    low = text.lower()
+    for m in RE_ASCII.finditer(low):
+        s = m.group(0).strip("._")
+        if len(s) < 2:
+            continue
+        bump("a:" + s)
+        if "_" in s or "." in s:
+            for part in re.split(r"[._]", s):
+                if len(part) >= 3:
+                    bump("a:" + part)
+    for m in RE_CJK.finditer(text):
+        run = m.group(0)
+        for i in range(len(run)):
+            bump("c:" + run[i])
+            if i + 1 < len(run):
+                bump("b:" + run[i:i + 2])
+        if HAVE_JIEBA and len(run) >= 4:
+            for w in jieba.lcut(run):
+                if len(w) >= 2:
+                    bump("w:" + w)
+        elif 2 <= len(run) <= 8:
+            bump("w:" + run)
+    return tf
+
+
+def split_chunks(text: str):
+    """按 ## 切块；超长块按行二次切分。返回 [(heading, line_start, line_end, body)]。"""
+    lines = text.splitlines()
+    heads = [(i, l.strip()) for i, l in enumerate(lines) if l.startswith("## ")]
+    raw = []
+    if not heads:
+        raw.append(("（全文）", 0, len(lines)))
+    else:
+        if heads[0][0] > 0:
+            raw.append(("（导言）", 0, heads[0][0]))
+        for idx, (ln, _h) in enumerate(heads):
+            end = heads[idx + 1][0] if idx + 1 < len(heads) else len(lines)
+            raw.append((lines[ln].lstrip("# ").strip(), ln, end))
+
+    out = []
+    for head, s, e in raw:
+        buf, buf_start, seq, size = [], s, 0, 0
+        for i in range(s, e):
+            ln_len = len(lines[i]) + 1
+            if size + ln_len > MAX_CHUNK and buf:
+                body = "\n".join(buf).strip()
+                if body:
+                    out.append((head if seq == 0 else f"{head}（续{seq}）", buf_start + 1, i, body))
+                seq += 1
+                buf, buf_start, size = [], i, 0
+            buf.append(lines[i])
+            size += ln_len
+        body = "\n".join(buf).strip()
+        if body:
+            out.append((head if seq == 0 else f"{head}（续{seq}）", buf_start + 1, e, body))
+    return out
+
+
+def connect(mem_dir: Path):
+    """打开索引库。DB_OVERRIDE 非空时写到指定路径（用于零污染试跑）。"""
+    p = Path(DB_OVERRIDE) if DB_OVERRIDE else mem_dir / ".mem_index.sqlite"
+    return sqlite3.connect(p)
+
+
+def db_path(mem_dir: Path) -> Path:
+    return Path(DB_OVERRIDE) if DB_OVERRIDE else mem_dir / ".mem_index.sqlite"
+
+
+def init_schema(conn):
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS chunk(
+            id INTEGER PRIMARY KEY, file TEXT, heading TEXT,
+            l0 INTEGER, l1 INTEGER, body TEXT, tags TEXT);
+        CREATE TABLE IF NOT EXISTS posting(
+            term TEXT, cid INTEGER, tf INTEGER, PRIMARY KEY(term, cid));
+        CREATE INDEX IF NOT EXISTS ix_post_term ON posting(term);
+        CREATE TABLE IF NOT EXISTS manifest(file TEXT PRIMARY KEY, mtime REAL, chunks INTEGER);
+        CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
+        """
+    )
+
+
+def source_fingerprint() -> str:
+    """指纹：schema 版本 + 内置标签/别名 + 外挂 mem_tags.json / mem_alias.json 内容。
+    @修改记录
+      2026-12-24 | Xing4.1-Preview | DSH | 新建：tags/别名/schema 变更自动重建的依据
+    """
+    h = hashlib.sha256()
+    h.update(SCHEMA_VERSION.encode("utf-8"))
+    h.update(repr(sorted(BUILTIN_TAGS.items())).encode("utf-8"))
+    h.update(repr(sorted(BUILTIN_ALIAS.items())).encode("utf-8"))
+    for name in ("mem_tags.json", "mem_alias.json"):
+        f = HERE / name
+        if f.exists():
+            h.update(f.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def read_meta(conn, key):
+    row = conn.execute("SELECT v FROM meta WHERE k=?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+def write_meta(conn, key, val):
+    conn.execute("INSERT OR REPLACE INTO meta VALUES(?,?)", (key, str(val)))
+
+
+def maybe_rebuild(conn, mem_dir):
+    """schema 版本或标签/别名指纹变化 → 自动全量重建，返回新的 conn。
+    @修改记录
+      2026-12-24 | Xing4.1-Preview | DSH | 新建：改 mem_tags.json / 升级脚本不再静默用旧库
+    """
+    if read_meta(conn, "schema_version") == SCHEMA_VERSION and \
+            read_meta(conn, "tags_hash") == source_fingerprint():
+        return conn
+    print("⚠️ schema/标签/别名已变更，自动全量重建索引……")
+    conn.close()
+    build(mem_dir, rebuild=True)
+    return connect(mem_dir)
+
+
+def build(mem_dir: Path, rebuild=False):
+    """建/增量更新索引。逐日日志（YYYY-MM-DD.md）永不入索引（2026-11-16 用户定）。
+    @修改记录
+      2026-12-24 | Xing4.1-Preview | DSH | 建库时写入 schema 版本与 tags/别名指纹，供检索时自检
+    """
+    mem_dir.mkdir(parents=True, exist_ok=True)
+    conn = connect(mem_dir)
+    init_schema(conn)
+    if rebuild:
+        conn.executescript("DELETE FROM chunk; DELETE FROM posting; DELETE FROM manifest;")
+
+    tags_map = load_tags(mem_dir)
+    seen = {r[0]: r[1] for r in conn.execute("SELECT file, mtime FROM manifest")}
+    added = skipped = 0
+    for p in sorted(mem_dir.glob("*.md")):
+        if LOG_RE.match(p.name):
+            continue
+        mt = p.stat().st_mtime
+        if not rebuild and abs(seen.get(p.name, -1) - mt) < 1:
+            skipped += 1
+            continue
+        text = read_text(p)
+        tags = tags_map.get(p.name, "")
+        conn.execute("DELETE FROM posting WHERE cid IN (SELECT id FROM chunk WHERE file=?)", (p.name,))
+        conn.execute("DELETE FROM chunk WHERE file=?", (p.name,))
+        n = 0
+        for heading, l0, l1, body in split_chunks(text):
+            cur = conn.execute(
+                "INSERT INTO chunk(file, heading, l0, l1, body, tags) VALUES(?,?,?,?,?,?)",
+                (p.name, heading, l0, l1, body, tags))
+            cid = cur.lastrowid
+            # 只索引正文+标题：tags 只用于查询时的 ×1.25 加成，拼进倒排会把
+            # 标签词变成全文件每块都有的通用词，df 污染、idf 趋零（2026-12-24 实测回归用例的根因）
+            for t, f in terms_of(body + "\n" + heading).items():
+                conn.execute("INSERT OR REPLACE INTO posting VALUES(?,?,?)", (t, cid, f))
+            n += 1
+        conn.execute("INSERT OR REPLACE INTO manifest VALUES(?,?,?)", (p.name, mt, n))
+        added += 1
+    conn.commit()
+    write_meta(conn, "schema_version", SCHEMA_VERSION)
+    write_meta(conn, "tags_hash", source_fingerprint())
+    conn.commit()
+    total = conn.execute("SELECT COUNT(*) FROM chunk").fetchone()[0]
+    print(f"索引完成：更新 {added} 个文件，跳过 {skipped} 个未变文件；共 {total} 块 -> {db_path(mem_dir)}")
+    conn.close()
+
+
+def query_terms(q: str, alias: dict) -> dict:
+    """查询分词 + 别名展开，返回 {term: 权重}（权重＝词类基础权重，别名项再乘 W_ALIAS）。"""
+    w = {}
+    for t in terms_of(q):
+        mult = {"a:": W_ASCII, "w:": W_WORD, "b:": W_BIGRAM, "c:": W_CHAR}.get(t[:2], 1.0)
+        w[t] = max(w.get(t, 0.0), mult)
+    for key, exps in alias.items():
+        if key in q:
+            for e in exps:
+                for t in terms_of(e):
+                    mult = {"a:": W_ASCII, "w:": W_WORD, "b:": W_BIGRAM, "c:": W_CHAR}.get(t[:2], 1.0)
+                    w[t] = max(w.get(t, 0.0), mult * W_ALIAS)
+    return w
+
+
+def search(q: str, k=5, only_file=None, mem_dir=None):
+    """BM25 检索 + 结构加成 + 邻近加成 + 续块合并；返回 [{score,file,heading,l0,l1,snippet}]。
+    @修改记录
+      2026-12-24 | Xing4.1-Preview | DSH | 打分换 BM25（k1=1.5,b=0.75）；--file 打分前预过滤；
+                                       多关键词首现跨度≤300 字 ×1.12；续块按父标题合并去重
+    """
+    mem_dir = mem_dir or find_mem_dir()
+    conn = connect(mem_dir)
+    init_schema(conn)
+    if not db_path(mem_dir).exists() or conn.execute("SELECT COUNT(*) FROM chunk").fetchone()[0] == 0:
+        conn.close()
+        build(mem_dir, rebuild=True)
+        conn = connect(mem_dir)
+        init_schema(conn)
+    conn = maybe_rebuild(conn, mem_dir)
+    n_docs = conn.execute("SELECT COUNT(*) FROM chunk").fetchone()[0] or 1
+    qt = query_terms(q, load_alias())
+    if not qt:
+        conn.close()
+        return []
+    doclen = {cid: s for cid, s in conn.execute("SELECT cid, SUM(tf) FROM posting GROUP BY cid")}
+    avgdl = (sum(doclen.values()) / len(doclen)) if doclen else 1.0
+    cand = None
+    if only_file:  # --file 打分前预过滤：只给目标文件的块打分，top-k 不再被其他文件挤占
+        cand = {r[0] for r in conn.execute(
+            "SELECT id FROM chunk WHERE file LIKE ?", (f"%{only_file}%",))}
+    scores = {}
+    for t, qw in qt.items():
+        rows = conn.execute("SELECT cid, tf FROM posting WHERE term=?", (t,)).fetchall()
+        if not rows:
+            continue
+        idf = math.log(1.0 + (n_docs - len(rows) + 0.5) / (len(rows) + 0.5))
+        for cid, tf in rows:
+            if cand is not None and cid not in cand:
+                continue
+            norm = tf + K1 * (1.0 - B + B * doclen.get(cid, avgdl) / avgdl)
+            scores[cid] = scores.get(cid, 0.0) + qw * idf * tf * (K1 + 1) / norm
+    if not scores:
+        conn.close()
+        return []
+    qraw = [t[2:] for t in qt if t[:2] in ("w:", "a:", "b:")]
+    scored = []
+    for cid, d in scores.items():
+        row = conn.execute("SELECT file, heading, l0, l1, body, tags FROM chunk WHERE id=?", (cid,)).fetchone()
+        if not row:
+            continue
+        f, head, l0, l1, body, tags = row
+        mult = 1.0
+        if any(x and x in head.lower() for x in qraw):
+            mult *= 1.6
+        if tags and any(x and x in tags.lower() for x in qraw):
+            mult *= 1.25
+        if any(x and x in f.lower() for x in qraw):
+            mult *= 1.15
+        if len(qraw) >= 2:  # 多关键词邻近加成：各词首现跨度小 → 更可能是同一处事实
+            low = body.lower()
+            pos = [low.find(x.lower()) for x in qraw if x]
+            if all(p >= 0 for p in pos) and max(pos) - min(pos) <= PROX_SPAN:
+                mult *= PROX_BONUS
+        scored.append((d * mult, f, head, l0, l1, body))
+    conn.close()
+    scored.sort(reverse=True, key=lambda x: x[0])
+    # 续块合并：同 file + 同父标题（去掉「（续N）」后缀）的块合成一条，取组内最高分
+    groups, order = {}, []
+    for sc, f, head, l0, l1, body in scored:
+        key = (f, RE_CONT.sub("", head))
+        if key not in groups:
+            groups[key] = {"score": sc, "file": f, "heading": RE_CONT.sub("", head),
+                           "l0": l0, "l1": l1, "bodies": [body], "merged": 0}
+            order.append(key)
+        else:
+            g = groups[key]
+            g["merged"] += 1
+            g["l1"] = max(g["l1"], l1)
+            g["bodies"].append(body)
+            g["score"] = max(g["score"], sc)
+    out = []
+    for key in order:
+        if len(out) >= k:
+            break
+        g = groups[key]
+        note = f"（含 {g['merged']} 个续块）" if g["merged"] else ""
+        out.append({"score": round(g["score"], 4), "file": g["file"],
+                    "heading": g["heading"] + note, "l0": g["l0"], "l1": g["l1"],
+                    "snippet": snippet("\n".join(g["bodies"]), qraw)})
+    return out
+
+
+def snippet(body: str, keys, ctx=70, span=220, cap=440):
+    """多关键词片段：首个命中为锚、向后覆盖全部命中（上限 cap），前留 ctx。
+    @修改记录
+      2026-12-24 | Xing4.1-Preview | DSH | 由「最早命中单窗口 220 字」改为「首命中锚定 + 全命中覆盖」
+    """
+    flat = re.sub(r"\s+", " ", body).strip()
+    low = flat.lower()
+    hits = []
+    for kk in keys:
+        if not kk:
+            continue
+        p = low.find(kk.lower())
+        if p >= 0:
+            hits.append((p, len(kk)))
+    if not hits:
+        return flat[:180]
+    hits.sort()
+    lo = max(0, hits[0][0] - ctx)
+    hi = min(len(flat), hits[-1][0] + hits[-1][1] + ctx)
+    if hi - lo > cap:
+        hi = lo + cap
+    seg = flat[lo:hi]
+    return ("…" if lo else "") + seg + ("…" if hi < len(flat) else "")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("query", nargs="*", help="检索关键词")
+    ap.add_argument("-k", type=int, default=5)
+    ap.add_argument("--mem", default=None, help="memory 目录，默认自动发现")
+    ap.add_argument("--file", default=None, help="限定文件名（子串匹配）")
+    ap.add_argument("--rebuild", action="store_true")
+    ap.add_argument("--db", default=None, help="索引库路径，默认 <mem>/.mem_index.sqlite")
+    ap.add_argument("--stats", action="store_true")
+    ap.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+
+    global DB_OVERRIDE
+    DB_OVERRIDE = a.db
+    mem_dir = find_mem_dir(a.mem)
+    if a.rebuild:
+        build(mem_dir, rebuild=True)
+        return
+    if a.stats:
+        db = db_path(mem_dir)
+        if not db.exists():
+            print("尚未建索引，先跑 --rebuild")
+            return
+        conn = connect(mem_dir)
+        init_schema(conn)
+        for f, m, n in conn.execute("SELECT file, mtime, chunks FROM manifest ORDER BY file"):
+            print(f"{n:3d} 块  {time.strftime('%Y-%m-%d %H:%M', time.localtime(m))}  {f}")
+        tot = conn.execute("SELECT COUNT(*) FROM chunk").fetchone()[0]
+        pt = conn.execute("SELECT COUNT(*) FROM posting").fetchone()[0]
+        print(f"合计 {tot} 块 / {pt} 条倒排")
+        conn.close()
+        return
+
+    q = " ".join(a.query).strip()
+    if not q:
+        print('请输入关键词，例：python mem_search.py "关键词1 关键词2"')
+        return
+    res = search(q, a.k, a.file, mem_dir)
+    if a.json:
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return
+    if not res:
+        print(f"无命中：{q}")
+        return
+    print(f"检索「{q}」 top{len(res)}：")
+    for i, r in enumerate(res, 1):
+        print(f"\n[{i}] {r['score']:.3f}  {r['file']}:{r['l0']}-{r['l1']}  {r['heading']}")
+        print(f"    {r['snippet']}")
+
+
+if __name__ == "__main__":
+    main()
