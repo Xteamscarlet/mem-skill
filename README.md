@@ -21,7 +21,7 @@ npx skills add <owner>/mem-skill -g -y -s mem-skill
 
 ## 存量项目沉淀记忆
 
-对旧项目说「把 xx 模块总结成记忆」→ agent 按 SKILL.md 的「模块记忆沉淀」工作流：先查旧记忆 → 探索代码（大模块可并行 subagent 分区探索）→ 写专题 md → 补标签 → 重建索引 + 回归验收。subagent 按模块规模决定，小模块 inline 探索即可。
+对旧项目说「把 xx 模块总结成记忆」→ agent 按 SKILL.md 的「模块记忆沉淀」工作流：先查旧记忆 → grep/glob 规模探测（文件 ≥30 或行数 ≥8000 才并行 subagent，小模块 inline）→ 写专题 md → 补标签 → 重建索引 + 回归验收。
 
 ## 检索原理（简）
 
