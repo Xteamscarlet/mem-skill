@@ -14,10 +14,12 @@
 ## 安装
 
 ```bash
-npx skills add <owner>/mem-skill -g -y -s mem-skill
+npx skills add <owner>/mem-skill -g -y -s mem
 ```
 
-在新项目里对 agent 说「用 mem-skill 初始化项目记忆」即可；agent 会按 SKILL.md 的步骤装工具、写 AGENTS.md、建骨架、跑回归验收。
+技能名 `mem`（frontmatter name），显性调用：`/mem` 或直接说「用 mem 初始化项目记忆 / 把 xx 模块总结成记忆」。
+
+在新项目里对 agent 说「用 mem 初始化项目记忆」即可；agent 会按 SKILL.md 的步骤装工具、写 AGENTS.md、建骨架、跑回归验收。
 
 ## 存量项目沉淀记忆
 
