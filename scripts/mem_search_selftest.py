@@ -1,0 +1,125 @@
+# -*- coding: utf-8 -*-
+"""
+记忆检索回归测试 —— 跑 mem_testcases.json 里的用例，判定 top-n 是否命中期望的 文件/标题。
+
+用法：
+  python mem_search_selftest.py                       # 自动选套（按 marker 文件是否存在）
+  python mem_search_selftest.py --suite your_project
+  python mem_search_selftest.py --mem D:/yourproj/.workbuddy/memory
+  python mem_search_selftest.py --rebuild             # 先重建索引再测
+  python mem_search_selftest.py --show-all            # 连 PASS 的返回也打印
+
+退出码：0 全部通过（known_fail 不计）；1 有失败；2 环境/套件问题。
+
+@修改记录
+  2026-11-16 | DeepSeek-V4.1-Flash | WorkBuddy | 新建：用例驱动回归，支持 known_fail 与多项目套件
+  2026-11-16 | DeepSeek-V4.1-Flash | WorkBuddy | 去掉 --include-logs 透传（开关已砍）
+"""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+import mem_search as ms  # noqa: E402
+
+
+def pick_suite(mem_dir: Path, want=None):
+    """按 marker 文件命中数选套件；同分优先 want。"""
+    cfg = json.loads((HERE / "mem_testcases.json").read_text(encoding="utf-8"))["suites"]
+    if want and want != "auto":
+        if want not in cfg:
+            sys.exit(f"套件不存在：{want}，可选 {list(cfg)}")
+        return want, cfg[want]
+    scored = []
+    for name, s in cfg.items():
+        if (mem_dir / s["marker"]).exists():
+            scored.append((sum(1 for p in mem_dir.glob("*.md") if p.name in
+                               {c["file"] for c in s["cases"]}), name))
+    if not scored:
+        sys.exit("无法识别项目：marker 文件都不存在，请用 --suite 显式指定")
+    scored.sort(reverse=True)
+    return scored[0][1], cfg[scored[0][1]]
+
+
+def hit(res, case):
+    """top-n 里是否存在 file 精确等 & heading 含 head 的条目。"""
+    for r in res[: case.get("n", 1)]:
+        if r["file"] != case["file"]:
+            continue
+        if not case.get("head") or case["head"].lower() in r["heading"].lower():
+            return r
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mem", default=None)
+    ap.add_argument("--suite", default="auto")
+    ap.add_argument("--rebuild", action="store_true")
+    ap.add_argument("--db", default=None, help="索引库路径（试跑他项目时用临时库，zero-pollution）")
+    ap.add_argument("--show-all", action="store_true")
+    a = ap.parse_args()
+
+    ms.DB_OVERRIDE = a.db
+    mem_dir = ms.find_mem_dir(a.mem)
+    suite, cfg = pick_suite(mem_dir, a.suite)
+    if a.rebuild:
+        ms.build(mem_dir, rebuild=True)
+
+    cases = cfg["cases"]
+    need = {c["file"] for c in cases}
+    missing = sorted(f for f in need if not (mem_dir / f).exists())
+    if missing:
+        print(f"⚠️ 套件 {suite} 引用的文件不存在：{missing}（相关用例会失败）")
+
+    print(f"套件 {suite}  目录 {mem_dir}\n" + "-" * 78)
+    t0 = time.time()
+    ok = fail = known = 0
+    fails = []
+    for c in cases:
+        res = ms.search(c["q"], c.get("n", 1), c.get("file") if c.get("strict_file") else None, mem_dir)
+        got = hit(res, c)
+        top = res[0] if res else None
+        brief = (f"{top['file']}:{top['l0']} {top['heading'][:26]} ({top['score']:.3f})"
+                 if top else "无命中")
+        if got:
+            if c.get("known_fail"):
+                known += 1
+                print(f"[已知失败但命中] {c['q']}  ->  {got['file']}:{got['l0']} {got['heading'][:26]}")
+            else:
+                ok += 1
+                print(f"[PASS {c.get('n',1)}] {c['q']:<28} -> {got['file']}:{got['l0']} {got['heading'][:30]}")
+        else:
+            if c.get("known_fail"):
+                known += 1
+                print(f"[已知失败] {c['q']:<28} -> 期望 {c['file']}/{c['head']}，实际 {brief}")
+            else:
+                fail += 1
+                fails.append((c, top))
+                print(f"[FAIL] {c['q']:<28} -> 期望 {c['file']}/{c['head']}，实际 {brief}")
+        if a.show_all and got:
+            print(f"        片段：{got['snippet'][:150]}")
+
+    total = ok + fail
+    rate = (ok / total * 100) if total else 0.0
+    print("-" * 78)
+    print(f"结论：通过 {ok} / 失败 {fail} / 已知缺条 {known}   准确率 {rate:.1f}%   耗时 {time.time()-t0:.2f}s")
+    if fails:
+        print("\n失败明细（含实际 top 返回，便于调权重或补记忆）：")
+        for c, top in fails:
+            print(f"  · 「{c['q']}」期望 {c['file']} / 标题含「{c['head']}」")
+            print(f"    实际 top1：{top['file'] if top else '无'} / {top['heading'] if top else ''}")
+    return 1 if fail else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
