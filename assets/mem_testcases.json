@@ -1,0 +1,12 @@
+{
+  "_comment": "记忆检索回归用例。file 精确等、head 为标题须包含的子串（不区分大小写）。known_fail 表示已确认为「记忆缺条」，不算失败但会单独列出。复制本文件后按 MEMORY.md 实际标题改 3~5 条用例。",
+  "suites": {
+    "your_project": {
+      "marker": "MEMORY.md",
+      "cases": [
+        {"q": "<查询词1>", "file": "MEMORY.md", "head": "<标题1>", "n": 1},
+        {"q": "<查询词2>", "file": "MEMORY.md", "head": "<标题2>", "n": 1}
+      ]
+    }
+  }
+}
