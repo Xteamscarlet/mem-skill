@@ -14,9 +14,15 @@
 python .workbuddy/tools/mem_search.py "关键词1 关键词2"   # top5：输出 文件:起止行 + 片段
 python .workbuddy/tools/mem_search.py "关键词" -k 3        # 指定条数
 python .workbuddy/tools/mem_search.py "关键词" --file 文件名  # 限定文件
+python .workbuddy/tools/mem_search.py '"精确短语"'          # 短语算子：连续匹配（跨换行/跨续块可命中）
+python .workbuddy/tools/mem_search.py "关键词 -排除词"       # 排除算子：剔除含该词的结果组
+python .workbuddy/tools/mem_search.py "词A OR 词B"          # OR 算子：任一分支命中，跨组取最高分
 python .workbuddy/tools/mem_search.py --stats              # 看索引块数
 python .workbuddy/tools/mem_search_selftest.py             # 回归验收
 ```
+
+- 算子细则：短语/排除在父组（父块+续块聚合）上按字面判定，别名展开只作用打分；CJK 排除走去空白子串、纯 ASCII 走词边界；PowerShell 5.1 内层引号写 `\"`（如 `'关键词 \"精确短语\"'`）。
+- 标签/别名全部外置：同目录 `mem_tags.json`（`{"文件名": "关键词 …"}`）与 `mem_alias.json`（`{"口语": ["真实词1", "真实词2"]}`），脚本无内置表，改完检索时自动重建。
 
 - 索引＝`.workbuddy/memory/*.md` 按 `##` 切块，库在 `.workbuddy/memory/.mem_index.sqlite`（可删，`--rebuild` 重建）。
 - 检索＝**BM25 稀疏打分 + 结构加成（标题×1.6 / 标签×1.25 / 文件名×1.15）+ 多关键词邻近加成 + 别名扩展**；装了 jieba 用真分词（没装回退 bigram）。**故意不用稠密语义向量**：记忆里全是精确专名（接口名/字段名/值集编码），语义向量会把不同口径的近义词糊到一起。

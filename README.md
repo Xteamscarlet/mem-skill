@@ -5,6 +5,9 @@
 - **项目级记忆入口**：根目录 `AGENTS.md`（硬约束 + 路由索引，会话自动注入）
 - **专题记忆**：`.workbuddy/memory/*.md`，按 `##` 切块，结论即时沉淀
 - **检索工具**：`.workbuddy/tools/mem_search.py` —— BM25 稀疏打分 + 结构加权（标题×1.6 / 标签×1.25 / 文件名×1.15）+ 多关键词邻近加成 + 别名扩展；可选 jieba 真分词
+- **查询算子**：`"精确短语"`（跨换行/跨续块命中）、`-排除词`（CJK 去空白子串 / ASCII 词边界）、`A OR B`（多分支取最高分）；纯关键词查询行为与旧版逐位一致
+- **标签/别名外置**：`mem_tags.json` / `mem_alias.json` 全部外置 json，脚本零项目专名、零内置表
+- **索引自愈**：schema/标签/别名指纹变更自动全量重建；专题 md 修改/新增/删除按 mtime 增量更新
 - **回归测试**：`mem_search_selftest.py` + `mem_testcases.json`，检索质量可量化
 
 ## 为什么不用语义向量
@@ -29,12 +32,13 @@ npx skills add <owner>/mem-skill -g -y -s mem
 
 - 切块：`##` 标题切块，单块 >1800 字符按行二次切分（「（续N）」），检索命中按父标题合并
 - 打分：BM25（k1=1.5, b=0.75），查询侧保留词类权重（精确符号 > 整词 > bigram > 单字）
-- 自愈：meta 表记 schema 版本 + 标签/别名指纹，变更后检索时自动全量重建
+- 自愈：meta 表记 schema 版本 + 标签/别名指纹，变更后检索时自动全量重建；专题 md 的修改/新增/删除按 mtime 增量更新
+- 算子：`"短语"` 父组聚合双通道匹配（去空白/单空格）；`-词` 排除（CJK 去空白子串、ASCII `\b` 词边界）；`OR` 切组跨组取 max。PowerShell 5.1 写法：`python .workbuddy/tools/mem_search.py '综判 \"全量覆盖\"'`
 - 逐日日志永不入索引（流水账词频高会压过专题结论）
 
 ## 脱敏声明
 
-本仓库脚本已剥离具体项目的标签表、别名表与业务专名，`BUILTIN_TAGS`/`BUILTIN_ALIAS` 为空模板；各项目用 `mem_tags.json` / `mem_alias.json` 覆盖。
+本仓库脚本零项目专名：标签/别名全部外置 `mem_tags.json` / `mem_alias.json`（assets 提供空模板），脚本内无内置表；各项目按实际填写自己的 json。
 
 ## License
 
