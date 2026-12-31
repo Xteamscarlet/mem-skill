@@ -42,11 +42,13 @@ jieba：可选依赖。装了用真分词（长中文串切词补 w: 项），�
                                         CLI parse_known_args 回收裸 -词；mtime glob→stat 间文件被删 FileNotFoundError 硬化
   2026-12-31 | qwen4-max | WorkBuddy | 连接复用缓存（_CONN/close_connections/atexit）+ schema_version 命中跳过 init_schema；
                                        移除重复 conn.close() 与冗余 init_schema；posting/chunk 改 _in_chunks(900) 批量 IN 消 N+1
-      2026-12-31 | qwen4-max | WorkBuddy | 归一化预计算（schema6）：chunk 落三小写域列 body_ns/body_fl/body_low
-                                       （先 lower 再归一化），父组聚合改小写域拼接、_group_passes 改五参、邻近加成用存储 body_low
-      2026-12-31 | qwen4-max | WorkBuddy | T2 自清：删 h_real 第 6 参与 _fix_blank_heading（search 中不可达的死代码）；
-                                       删 HEADING_FALLBACK/stored_heading 占位往返（简报/plan/spec 均未要求，且 BASE 的
-                                       heading 空串口径已与冻结参照逐字一致）；split_chunks/build/标题加成回到 BASE 语义；注释如实
+  2026-12-31 | qwen4-max | WorkBuddy | 归一化预计算（schema6）：chunk 落三小写域列 body_ns/body_fl/body_low
+                                   （先 lower 再归一化），父组聚合改小写域拼接、_group_passes 改五参、邻近加成用存储 body_low
+  2026-12-31 | qwen4-max | WorkBuddy | T2 自清：删 h_real 第 6 参与 _fix_blank_heading（search 中不可达的死代码）；
+                                   删 HEADING_FALLBACK/stored_heading 占位往返（简报/plan/spec 均未要求，且 BASE 的
+                                   heading 空串口径已与冻结参照逐字一致）；split_chunks/build/标题加成回到 BASE 语义；注释如实
+  2026-12-31 | qwen4-max | WorkBuddy | T2 评审 Minor：重建提示提为常量 REBUILD_NOTICE；本块新增行缩进对齐邻行；
+                                   connect() 缓存未命中时 PRAGMA 查 chunk 缺列 → DROP 三表 + init_schema 自愈
 """
 
 import argparse
@@ -78,6 +80,8 @@ LOG_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
 MAX_CHUNK = 1800  # 单块字符上限，超长按行二次切分（行号仍准确）
 DB_OVERRIDE = None  # 由 --db 设置；非空时索引写到该路径
 SCHEMA_VERSION = "6"  # 打分/分词/指纹逻辑变更时 +1；旧库检索时自动重建（6=chunk 三小写域列）
+REBUILD_NOTICE = "⚠️ 索引结构或标签/别名已变更，自动全量重建索引……"  # 重建提示（版本/指纹变更与缺列自愈共用）；测试引用本常量
+NORM_COLUMNS = ("body_ns", "body_fl", "body_low")  # schema6 落 chunk 的三小写域列（缺列自愈的检查对象）
 K1, B = 1.5, 0.75  # BM25 参数（tf 饱和 + 长度归一化）
 PROX_SPAN, PROX_BONUS = 300, 1.12  # 多关键词首现跨度 ≤300 字 → 乘性加成
 MERGE_DECAY_K, MERGE_MIN_FACTOR = 0.12, 0.5  # 超长合并块降权：每多 1 个续块按 1/(1+k*n) 降权，下限 0.5
@@ -207,7 +211,7 @@ def split_chunks(text: str):
     空标题行（「##」「## 」「##\\t」）经 lstrip('# ') 后为空串 → 标题即空串，与冻结参照逐字一致；
     下游 build/search 全程按空串处理（空串无标题词、不计标题加成、父组聚合为 "\\n"+正文），口径不变。
     @修改记录
-      2026-12-31 | qwen4-max | WorkBuddy | T2：注释如实——空标题行块的标题即空串（与冻结参照逐字一致，不引入占位串）
+  2026-12-31 | qwen4-max | WorkBuddy | T2：注释如实——空标题行块的标题即空串（与冻结参照逐字一致，不引入占位串）
     """
     lines = text.splitlines()
     heads = [(i, l.strip()) for i, l in enumerate(lines) if l.startswith("## ")]
@@ -250,8 +254,13 @@ def connect(mem_dir: Path):
     """打开索引库（按规范化路径缓存复用连接）。DB_OVERRIDE 非空时写到指定路径（用于零污染试跑）。
     首次打开时读 meta.schema_version：已存在且等于 SCHEMA_VERSION 时跳过 init_schema，
     空库/未建表（OperationalError）或版本不符时才调用 init_schema 兜底。
+    版本相符但 chunk 表被外部改缺列（PRAGMA table_info(chunk) 缺 NORM_COLUMNS 任一列）时自愈：
+    打印含 REBUILD_NOTICE 的提示 → 同连接 DROP chunk/posting/manifest → init_schema（meta 保留），
+    随后 search 的空库检查看到 0 块会触发 build(rebuild=True) 全量重建；此处不得递归调用 build。
+    该 PRAGMA 只在缓存未命中（打开新连接）时执行一次，不进 search 热路径，sqlcount 预算不受影响。
     @修改记录
       2026-12-31 | qwen4-max | WorkBuddy | 新增 _CONN 连接复用缓存 + schema_version 命中跳过 init_schema
+      2026-12-31 | qwen4-max | WorkBuddy | 缺列自愈：版本相等时 PRAGMA table_info(chunk) 查三归一化列，缺列则提示+DROP 三表+init_schema
     """
     key = str(Path(db_path(mem_dir)).resolve())
     conn = _CONN.get(key)
@@ -265,6 +274,19 @@ def connect(mem_dir: Path):
         ver = None
     if ver != SCHEMA_VERSION:
         init_schema(conn)
+    else:
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(chunk)")}
+        except sqlite3.OperationalError:
+            cols = set()  # 表损坏到读不出结构：交 init_schema 兜底
+        if not cols:
+            init_schema(conn)  # chunk 表缺失：补建空表，后续空库检查触发重建
+        else:
+            missing = [c for c in NORM_COLUMNS if c not in cols]
+            if missing:
+                print(f"{REBUILD_NOTICE}（chunk 表缺列 {'/'.join(missing)}）")
+                conn.executescript("DROP TABLE IF EXISTS chunk; DROP TABLE IF EXISTS posting; DROP TABLE IF EXISTS manifest;")
+                init_schema(conn)  # meta 保留；本函数不调 build，search 的空库检查负责全量重建
     _CONN[key] = conn
     return conn
 
@@ -300,7 +322,7 @@ def init_schema(conn):
     检索时父组聚合直接拼接、免逐块 regex）。
     @修改记录
       2026-12-31 | qwen4-max | WorkBuddy | chunk 表加 doclen INTEGER NOT NULL DEFAULT 0（schema5）
-      2026-12-31 | qwen4-max | WorkBuddy | chunk 表加 body_ns/body_fl/body_low TEXT NOT NULL DEFAULT ''（schema6）
+  2026-12-31 | qwen4-max | WorkBuddy | chunk 表加 body_ns/body_fl/body_low TEXT NOT NULL DEFAULT ''（schema6）
     """
     conn.executescript(
         """
@@ -352,7 +374,7 @@ def maybe_rebuild(conn, mem_dir):
     if read_meta(conn, "schema_version") == SCHEMA_VERSION and \
             read_meta(conn, "tags_hash") == source_fingerprint():
         return conn
-    print("⚠️ schema/标签/别名已变更，自动全量重建索引……")
+    print(REBUILD_NOTICE)
     build(mem_dir, rebuild=True)
     return conn
 
@@ -367,7 +389,7 @@ def build(mem_dir: Path, rebuild=False):
                                        增量清理已删除文件（mtime 自愈的删除分支）
       2026-12-31 | qwen4-max | WorkBuddy | build 侧 glob→stat 竞态硬化：FileNotFoundError 视为已删除跳过（同 search 型）
       2026-12-31 | qwen4-max | WorkBuddy | 移除末尾 conn.close() 以复用缓存连接（保留 commit）
-      2026-12-31 | qwen4-max | WorkBuddy | chunk INSERT 增落三小写域列：先 body.lower() 再去空白 / 扁平+strip / 原样（schema6）
+  2026-12-31 | qwen4-max | WorkBuddy | chunk INSERT 增落三小写域列：先 body.lower() 再去空白 / 扁平+strip / 原样（schema6）
     """
     mem_dir.mkdir(parents=True, exist_ok=True)
     conn = connect(mem_dir)
@@ -535,7 +557,7 @@ def _group_passes(agg_ns: str, agg_fl: str, agg_low: str, phrases, excludes) -> 
     @修改记录
       2026-12-31 | qwen4-max | WorkBuddy | 新建：父组粒度短语双通道/排除过滤
       2026-12-31 | qwen4-max | WorkBuddy | CJK 排除改去空白子串通道（对齐设计稿，跨换行拆字块可排除；仅算子路径）
-      2026-12-31 | qwen4-max | WorkBuddy | 改五参 (agg_ns, agg_fl, agg_low, phrases, excludes)：三小写域由 chunk 预计算列拼出，正文零 regex
+  2026-12-31 | qwen4-max | WorkBuddy | 改五参 (agg_ns, agg_fl, agg_low, phrases, excludes)：三小写域由 chunk 预计算列拼出，正文零 regex
     """
     for ph in phrases:
         pl = ph.lower()
@@ -575,8 +597,8 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
       2026-12-31 | qwen4-max | WorkBuddy | fix-round1：snippet 恢复分数降序 bodies 序（纯查询结果逐字节不变），l0 行序仅作短语/排除匹配聚合副本
       2026-12-31 | qwen4-max | WorkBuddy | 复用缓存连接（删 conn.close() 与显式 init_schema/重连）；
                                        posting/chunk 改 _in_chunks(900) 批量 IN 消 N+1，保持 scores 插入序与打分公式逐字不变
-      2026-12-31 | qwen4-max | WorkBuddy | chunk SELECT 扩三小写域列，parts 携带 (l0, body, ns, fl, low)；
-                                       父组聚合改小写域拼接 + _group_passes 五参；邻近加成用存储 body_low；bodies 分数序不动
+  2026-12-31 | qwen4-max | WorkBuddy | chunk SELECT 扩三小写域列，parts 携带 (l0, body, ns, fl, low)；
+                                   父组聚合改小写域拼接 + _group_passes 五参；邻近加成用存储 body_low；bodies 分数序不动
     """
     mem_dir = mem_dir or find_mem_dir()
     conn = connect(mem_dir)

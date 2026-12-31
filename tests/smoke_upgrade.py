@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
 """冒烟：索引自愈 —— schema 版本分支 + 标签指纹分支 + 跨脚本 schema5→6 升级。
 
-三个分支（全部在 %TEMP% 独立临时目录中，合成语料零专名）：
+四个分支（全部在 %TEMP% 独立临时目录中，合成语料零专名）：
  ① schema 版本分支：新脚本建临时库 → 外部 sqlite3 连接把 meta.schema_version 改 "5" 并 commit/close →
-    ms.close_connections() → 再 search → 断言打印「自动全量重建」、meta.schema_version=="6"、
+    ms.close_connections() → 再 search → 断言打印 ms.REBUILD_NOTICE（常量取值）、meta.schema_version=="6"、
     chunk 表 pragma 含 body_ns/body_fl/body_low、检索命中；
  ② 指纹分支：把 mem_search.py + mem_tags.json + mem_alias.json 拷进 %TEMP% 独立目录（HERE=副本目录），
     importlib 加载该副本建库 → 改副本 mem_tags.json 字节（加一个键）→ close → search →
     断言打印重建日志、meta.tags_hash 变化且等于新指纹、检索命中；
- ③ 跨脚本升级分支：冻结参照 reference_mem_search.py（schema5，无 close_connections API）以独立
+ ④ 缺列自愈分支：新脚本建库 → 外部连接 ALTER TABLE chunk DROP COLUMN body_ns（版本不变）→ close_connections →
+    search → 断言出现含 REBUILD_NOTICE 的重建提示、检索命中且与原结果全等、三列恢复、第二次不再重建；
+③ 跨脚本升级分支：冻结参照 reference_mem_search.py（schema5，无 close_connections API）以独立
     DB_OVERRIDE 临时路径 build 建 schema5 库（退出参照连接用 getattr 防御）→ 新脚本 DB_OVERRIDE
     指同一路径首次 search → 断言重建日志、meta=6、三列在、命中；再断言第二次 search 不再重建
     （幂等）、未定义域行为保持（k=0/空查询/--file 无命中/纯排除组 → []）。
@@ -44,7 +46,11 @@ except Exception:
 import mem_search as ms  # noqa: E402
 
 NORM_COLS = ("body_ns", "body_fl", "body_low")
-REBUILD_MARK = "自动全量重建"
+NOTICE = getattr(ms, "REBUILD_NOTICE", None)  # 重建提示以脚本常量为准，不在测试里硬编码字面串
+if not isinstance(NOTICE, str) or not NOTICE:
+    print("FAIL[前置]: mem_search 缺少模块级常量 REBUILD_NOTICE（str 且非空）")
+    sys.exit(1)
+REBUILD_MARK = NOTICE
 TAGS_JSON = {"alpha-notes.md": "甲标签 alpha beta 笔记"}
 ALIAS_JSON = {"甲": ["alpha"]}
 
@@ -282,6 +288,67 @@ def branch_cross_script(ref_path: Path) -> bool:
     return ok
 
 
+def branch_missing_columns() -> bool:
+    """分支④：meta.schema_version 仍等于 SCHEMA_VERSION，但外部把 chunk 表删掉一列 → search 自愈重建。
+    旧实现：版本相等即跳过 init_schema，后续 SELECT 报 OperationalError（红）；
+    现实现：connect() 缓存未命中时 PRAGMA table_info(chunk) 发现缺列 → 打印含 REBUILD_NOTICE 的提示，
+    同连接 DROP chunk/posting/manifest 后 init_schema（meta 保留）→ 空库检查触发全量重建。
+    @修改记录
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：缺列自愈分支④（T2 评审 Minor#2 红→绿）
+    """
+    with tempfile.TemporaryDirectory() as td:
+        corpus = make_corpus(Path(td))
+        db = Path(td) / "missing_col.sqlite"
+        ms.DB_OVERRIDE = str(db)
+        ok = True
+        try:
+            quiet(ms.build, corpus, rebuild=True)
+            res0, out0 = quiet(ms.search, "alpha", 5, None, corpus)
+            if REBUILD_MARK in out0 or not res0:
+                print(f"FAIL[分支④前置]: 刚建好的库 search 异常（stdout={out0.strip()!r}，命中 {len(res0)}）")
+                return False
+            ms.close_connections()
+            conn = sqlite3.connect(db)
+            try:
+                conn.execute("ALTER TABLE chunk DROP COLUMN body_ns")  # SQLite ≥3.35 支持
+                conn.commit()
+            finally:
+                conn.close()
+            ver, _h, cols0 = read_db(db)
+            if ver != ms.SCHEMA_VERSION or "body_ns" in cols0:
+                print(f"FAIL[分支④前置]: 外部删列未生效（version={ver!r} cols={sorted(cols0)}）")
+                return False
+            try:
+                res, out = quiet(ms.search, "alpha", 5, None, corpus)
+            except sqlite3.OperationalError as e:
+                print(f"FAIL[分支④ 缺列自愈]: 缺列库 search 抛 OperationalError（未自愈）：{e}")
+                return False
+            if REBUILD_MARK not in out:
+                print(f"FAIL[分支④ 缺列自愈]: 未打印含 REBUILD_NOTICE 的提示（stdout={out.strip()!r}）")
+                ok = False
+            ver1, _h1, cols1 = read_db(db)
+            missing = [c for c in NORM_COLS if c not in cols1]
+            if missing or ver1 != ms.SCHEMA_VERSION:
+                print(f"FAIL[分支④ 缺列自愈]: 重建后 version={ver1!r}，仍缺列 {missing}（现有 {sorted(cols1)}）")
+                ok = False
+            if not res or res != res0:
+                print(f"FAIL[分支④ 缺列自愈]: 检索结果未复原（命中 {len(res)}，原 {len(res0)}）")
+                ok = False
+            if ok:
+                print(f"PASS[分支④ 缺列自愈]: 提示有，三列恢复（{','.join(NORM_COLS)}），"
+                      f"schema_version={ver1}，命中 {len(res)} 条且与原结果全等")
+            res2, out2 = quiet(ms.search, "alpha", 5, None, corpus)
+            if REBUILD_MARK in out2 or res2 != res0:
+                print(f"FAIL[分支④幂等]: 自愈后第二次 search 行为异常（stdout={out2.strip()!r}）")
+                ok = False
+            else:
+                print("PASS[分支④幂等]: 自愈后第二次 search 不再重建，结果全等")
+        finally:
+            ms.close_connections()
+            ms.DB_OVERRIDE = None
+    return ok
+
+
 def main():
     if len(sys.argv) > 2:
         print("用法：python smoke_upgrade.py [reference_mem_search.py]")
@@ -292,6 +359,7 @@ def main():
     ok &= branch_schema_version()
     ok &= branch_fingerprint()
     ok &= branch_cross_script(ref_path)
+    ok &= branch_missing_columns()
     print("升级自愈冒烟：" + ("全部通过" if ok else "有失败"))
     return 0 if ok else 1
 

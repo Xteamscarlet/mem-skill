@@ -18,13 +18,16 @@
 退出码：0 全部等价 / 1 有不等价 / 2 参数或环境问题。
 @修改记录
   2026-12-31 | qwen4-max | WorkBuddy | 新建：归一化预计算差分守卫（先 lower 再归一化 vs 旧整段 lower→sub，含 sigma 回归）
+  2026-12-31 | qwen4-max | WorkBuddy | 新增 body_low 篡改判别断言（证明邻近加成读存储列而非现场 lower）
   2026-12-31 | qwen4-max | WorkBuddy | 补空标题行块的新旧差分、落库与参照逐块全等锚定
   2026-12-31 | qwen4-max | WorkBuddy | T2 自清：签名回到五参（对齐简报 S5）；删 h_real 哨兵剥离用例（search 中不可达）；
                                        空标题专项改为「含 heading 字段在内全等」的更强断言；split_chunks 改全字段全等；
                                        删掉与已移除的 HEADING_FALLBACK/stored_heading 相关的换算逻辑，注释与 PASS 文案如实
 """
+import contextlib
 import importlib.util
 import inspect
+import io
 import re
 import sqlite3
 import sys
@@ -406,6 +409,77 @@ def check_storage() -> bool:
     return ok
 
 
+def check_body_low_tamper() -> bool:
+    """body_low 篡改判别：触发邻近加成的块，其存储列 body_low 被外部改写后，同查询分数必须下降。
+    证明邻近加成确实读 chunk.body_low 存储列，而不是对 body 现场 body.lower()——
+    若实现被改回 body.lower()，篡改存储列不影响分数 → 本断言必红（判别力）。
+    恢复＝--rebuild 同口径重建后分数逐位复原。
+    @修改记录
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：body_low 篡改判别断言（T2 评审 Minor#3）
+    """
+    with tempfile.TemporaryDirectory() as td:
+        corpus = Path(td) / "memory"
+        corpus.mkdir()
+        # 目标块：两个查询词紧邻（跨度远小于 PROX_SPAN=300）→ 触发 ×PROX_BONUS 邻近加成；
+        # 干扰块：正文不含查询词（不会被命中），保证 N 与 idf 不受影响
+        (corpus / "prox-notes.md").write_text(
+            "# 邻近样例\n\n## 邻近块\nalpha beta 两个词紧邻出现，跨度很小。\n\n"
+            "## 干扰块\n与查询无关的正文。\n", encoding="utf-8")
+        q = "alpha beta"
+        db = Path(td) / "prox.sqlite"
+        ms.DB_OVERRIDE = str(db)
+        try:
+            quiet_call = contextlib.redirect_stdout(io.StringIO())
+            with quiet_call:
+                ms.build(corpus, rebuild=True)
+            base = ms.search(q, 5, None, corpus)
+            if not base:
+                print("FAIL[body_low篡改]: 前置——邻近语料无命中（用例构造失效）")
+                return False
+            file, l0 = base[0]["file"], base[0]["l0"]
+            conn = sqlite3.connect(db)
+            try:
+                row = conn.execute("SELECT id, body_low FROM chunk WHERE file=? AND l0=?", (file, l0)).fetchone()
+            finally:
+                conn.close()
+            if not row or "alpha" not in row[1] or "beta" not in row[1]:
+                print(f"FAIL[body_low篡改]: 前置——目标块 body_low 不含查询词（{row!r}）")
+                return False
+            cid = row[0]
+            # 实现把组分数 round 到 4 位小数：失去邻近加成后的期望＝round(原分/PROX_BONUS, 4)
+            expect = round(base[0]["score"] / ms.PROX_BONUS, 4)
+            ms.close_connections()
+            conn = sqlite3.connect(db)
+            try:
+                conn.execute("UPDATE chunk SET body_low=? WHERE id=?", ("zzz不存在串", cid))
+                conn.commit()
+            finally:
+                conn.close()
+            tampered = ms.search(q, 5, None, corpus)
+            got = tampered[0]["score"] if tampered else None
+            if got is not None and got >= base[0]["score"] - 1e-9:
+                print(f"FAIL[body_low篡改]: 篡改 body_low 后分数未下降（原 {base[0]['score']}，现 {got}）——"
+                      f"邻近加成未读取存储列（实现是否回退为 body.lower()？）")
+                return False
+            if got != expect:
+                print(f"FAIL[body_low篡改]: 篡改后分数 {got} 与「仅失去邻近加成」的期望 {expect} 不符")
+                return False
+            # 恢复：按 build(rebuild=True) 同口径重建后，分数逐位复原
+            ms.close_connections()
+            with contextlib.redirect_stdout(io.StringIO()):
+                ms.build(corpus, rebuild=True)
+            restored = ms.search(q, 5, None, corpus)
+            if restored != base:
+                print(f"FAIL[body_low篡改]: 重建后结果未复原\n  base={base}\n  restored={restored}")
+                return False
+        finally:
+            ms.close_connections()
+            ms.DB_OVERRIDE = None
+    print(f"PASS[body_low篡改]: 目标块 id={cid} 存储 body_low 被改写后分数 {base[0]['score']} -> {got}"
+          f"（= round(原值/PROX_BONUS, 4) = {expect}），重建后逐位复原（证明邻近加成读取存储列）")
+    return True
+
+
 def load_ref(path: Path):
     """以独立模块名加载冻结参照脚本（不调用其任何新 API）。"""
     spec = importlib.util.spec_from_file_location("mem_search_ref_norm", str(path))
@@ -544,6 +618,7 @@ def main():
     ok &= check_signature()
     ok &= check_differential()
     ok &= check_storage()
+    ok &= check_body_low_tamper()
     ok &= check_end_to_end(ref_path)
     print("归一化预计算差分冒烟：" + ("全部通过" if ok else "有失败"))
     return 0 if ok else 1
