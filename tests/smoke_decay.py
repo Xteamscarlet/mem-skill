@@ -8,8 +8,8 @@ stdlib 合成语料、零项目专名。拷到部署目录（与 mem_search.py �
 另含触底用例：两个续块数不同（均 ≥9）的等密长节，降权都被 max 钳到 MERGE_MIN_FACTOR=0.5，
 组分数必须全等（无下限的 1/(1+k*n) 严格递减，分数必不同）。
 @修改记录
-  2026-12-31 | qwen4-max | DSH | 新建：续块降权红测（超长泛词节 vs 精准短块排序断言）
-  2026-12-31 | qwen4-max | DSH | 注释如实（340 行=8 续块 factor≈0.5102 未触底）；补真正触底 0.5 用例
+  2026-12-31 | qwen4-max | WorkBuddy | 新建：续块降权红测（超长泛词节 vs 精准短块排序断言）
+  2026-12-31 | qwen4-max | WorkBuddy | 注释如实（340 行=8 续块 factor≈0.5102 未触底）；补真正触底 0.5 用例
 """
 import re
 import sys
@@ -34,8 +34,8 @@ def make_corpus(d: Path):
     checklist.md —— 首节「说明」不含查询词（兜底标签无加成），
       次节标题含「盘点」（×1.6）+ 短正文高密度命中（邻近×1.12），是精准短块。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：合成降权对照语料
-      2026-12-31 | qwen4-max | DSH | 注释如实：340 行实测 merged=8 / factor≈0.5102，未触底
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：合成降权对照语料
+      2026-12-31 | qwen4-max | WorkBuddy | 注释如实：340 行实测 merged=8 / factor≈0.5102，未触底
     """
     lines = ["# 仓库笔记", "", "## 库存 盘点 流程总览", ""]
     for i in range(340):
@@ -52,7 +52,7 @@ def make_floor_corpus(d: Path):
     满块词项密度与长度一致 → 两组未降权 max 分全等；行数不同使续块数均 ≥9 且互异
     （1/(1+0.12*n) 在 n≥9 时 <0.5，都被 max 钳到 MERGE_MIN_FACTOR=0.5）。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：真正触底 MERGE_MIN_FACTOR=0.5 的合成对照语料
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：真正触底 MERGE_MIN_FACTOR=0.5 的合成对照语料
     """
     for name, n in (("long-a.md", 420), ("long-b.md", 620)):
         lines = ["# 仓库笔记", "", "## 库存 盘点 流程总览", ""]
@@ -65,7 +65,7 @@ def check_floor() -> bool:
     """断言：两个续块数均 ≥9 且互异的等密长节组，降权后分数全等（都被钳到 0.5）。
     无下限公式严格递减，续块数不同分数必不同；全等即证明 max 下限生效。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：触底 0.5 行为断言（不同续块数同分）
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：触底 0.5 行为断言（不同续块数同分）
     """
     with tempfile.TemporaryDirectory() as td:
         corpus = Path(td) / "memory"

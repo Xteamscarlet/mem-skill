@@ -7,7 +7,7 @@ avgdl 仅统计 doclen>0 的块（保旧「有倒排的块」统计域，零词�
 退出码：0 全过 / 1 有失败 / 2 参数问题。
 基线 schema4 的 chunk 表无 doclen 列 → 本测试必失败（红测）。
 @修改记录
-  2026-12-31 | qwen4-max | DSH | 新建：doclen 落表红测（逐 cid 全等 + 零词块 avgdl 新旧口径全等）
+  2026-12-31 | qwen4-max | WorkBuddy | 新建：doclen 落表红测（逐 cid 全等 + 零词块 avgdl 新旧口径全等）
 """
 import sys
 import sqlite3
@@ -27,7 +27,7 @@ import mem_search as ms  # noqa: E402
 def check_doclen_equals_sum_tf(db: Path, label: str) -> bool:
     """逐 cid 断言 chunk.doclen == SUM(tf)（无倒排的零词块 doclen 应为 0）。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：doclen 与倒排聚合逐块全等断言
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：doclen 与倒排聚合逐块全等断言
     """
     conn = sqlite3.connect(db)
     try:
@@ -52,7 +52,7 @@ def check_avgdl_domain(db: Path, label: str) -> bool:
     """avgdl 新口径（chunk.doclen>0）与旧口径（posting SUM(tf) GROUP BY）全等。
     旧口径只含有倒排的块；零词块（doclen=0）必须同样被排除，否则分数漂移。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：avgdl 统计域新旧全等断言（保旧域护栏）
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：avgdl 统计域新旧全等断言（保旧域护栏）
     """
     conn = sqlite3.connect(db)
     try:
@@ -77,7 +77,7 @@ def make_zero_word_corpus(d: Path):
     """合成含零词块的语料：纯数字标题/正文不产生任何词项（doclen=0），
     另有一节 ASCII 词保证索引非空。零词块在旧口径里不进 avgdl 统计域。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：纯数字零词块合成语料
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：纯数字零词块合成语料
     """
     (d / "numbers.md").write_text(
         "# 99999\n\n## 12345\n67890 24680 13579\n\n"

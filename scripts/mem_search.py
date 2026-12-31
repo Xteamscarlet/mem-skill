@@ -30,14 +30,14 @@ jieba：可选依赖。装了用真分词（长中文串切词补 w: 项），�
   2026-11-16 | DeepSeek-V4.1-Flash | WorkBuddy | 改为可移植：--mem 自动发现、外挂 mem_tags.json、
                                                    可选索引日志、超长块二次切分、别名外挂
   2026-11-16 | DeepSeek-V4.1-Flash | WorkBuddy | 去掉 --include-logs 开关：逐日日志永不入索引
-  2026-12-24 | Xing4.1-Preview | DSH | BM25 打分替换非标准余弦；schema/tags 指纹自动重建；
+  2026-12-24 | Xing4.1-Preview | WorkBuddy | BM25 打分替换非标准余弦；schema/tags 指纹自动重建；
                                        续块按父标题合并；--file 打分前预过滤；多命中 snippet；
                                        jieba 可选分词；多关键词邻近加成
-  2026-12-31 | qwen4-max | DSH | 对齐超长合并块降权（1/(1+0.12*n)、下限 0.5、降权后按组重排）；
+  2026-12-31 | qwen4-max | WorkBuddy | 对齐超长合并块降权（1/(1+0.12*n)、下限 0.5、降权后按组重排）；
                                        内置标签/别名外置 mem_tags.json/mem_alias.json（脚本零项目专名）；SCHEMA_VERSION 升 4
-  2026-12-31 | qwen4-max | DSH | doclen 落 chunk 表（schema5）消掉每查询全倒排聚合，avgdl 仅统计 doclen>0 保旧域；
+  2026-12-31 | qwen4-max | WorkBuddy | doclen 落 chunk 表（schema5）消掉每查询全倒排聚合，avgdl 仅统计 doclen>0 保旧域；
                                        修复 mtime 增量自愈死代码（search 比对 manifest 与磁盘 md，变化即增量更新）
-  2026-12-31 | qwen4-max | DSH | 新增查询算子 parse_query（短语 "..." / 排除 -词 / OR，引号感知切组）；
+  2026-12-31 | qwen4-max | WorkBuddy | 新增查询算子 parse_query（短语 "..." / 排除 -词 / OR，引号感知切组）；
                                         search 多组打分（每组 qraw 多重集）+ 父组聚合短语/排除过滤 + 组内 decay 后跨组 max；
                                         CLI parse_known_args 回收裸 -词；mtime glob→stat 间文件被删 FileNotFoundError 硬化
 """
@@ -105,7 +105,7 @@ def find_mem_dir(explicit=None) -> Path:
 def load_tags(mem_dir: Path) -> dict:
     """标签：读同目录 mem_tags.json（str 值）；无标签的文件用文件名+首个标题兜底。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 删内置表，改为空字典起步、只读外挂 mem_tags.json（脚本零项目专名）
+      2026-12-31 | qwen4-max | WorkBuddy | 删内置表，改为空字典起步、只读外挂 mem_tags.json（脚本零项目专名）
     """
     tags = {}
     f = HERE / "mem_tags.json"
@@ -134,7 +134,7 @@ def load_tags(mem_dir: Path) -> dict:
 def load_alias() -> dict:
     """别名：读同目录 mem_alias.json（list 值）。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 删内置表，改为空字典起步、只读外挂 mem_alias.json（脚本零项目专名）
+      2026-12-31 | qwen4-max | WorkBuddy | 删内置表，改为空字典起步、只读外挂 mem_alias.json（脚本零项目专名）
     """
     alias = {}
     f = HERE / "mem_alias.json"
@@ -161,7 +161,7 @@ def read_text(p: Path) -> str:
 def terms_of(text: str) -> dict:
     """分词：ASCII 标识符 + CJK（jieba 可选整词 + bigram/单字兜底），返回 {term: tf}。
     @修改记录
-      2026-12-24 | Xing4.1-Preview | DSH | 长中文串（≥4 字）在装了 jieba 时切词补 w: 项；未装回退原逻辑
+      2026-12-24 | Xing4.1-Preview | WorkBuddy | 长中文串（≥4 字）在装了 jieba 时切词补 w: 项；未装回退原逻辑
     """
     tf = {}
 
@@ -239,7 +239,7 @@ def db_path(mem_dir: Path) -> Path:
 def init_schema(conn):
     """建表：chunk 含 doclen（块词项总数，建库时落表，检索免全倒排聚合）。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | chunk 表加 doclen INTEGER NOT NULL DEFAULT 0（schema5）
+      2026-12-31 | qwen4-max | WorkBuddy | chunk 表加 doclen INTEGER NOT NULL DEFAULT 0（schema5）
     """
     conn.executescript(
         """
@@ -259,8 +259,8 @@ def init_schema(conn):
 def source_fingerprint() -> str:
     """指纹：schema 版本 + 外挂 mem_tags.json / mem_alias.json 内容。
     @修改记录
-      2026-12-24 | Xing4.1-Preview | DSH | 新建：tags/别名/schema 变更自动重建的依据
-      2026-12-31 | qwen4-max | DSH | 删内置表 repr 两行，指纹只含 schema 与两个外挂 json 字节
+      2026-12-24 | Xing4.1-Preview | WorkBuddy | 新建：tags/别名/schema 变更自动重建的依据
+      2026-12-31 | qwen4-max | WorkBuddy | 删内置表 repr 两行，指纹只含 schema 与两个外挂 json 字节
     """
     h = hashlib.sha256()
     h.update(SCHEMA_VERSION.encode("utf-8"))
@@ -283,7 +283,7 @@ def write_meta(conn, key, val):
 def maybe_rebuild(conn, mem_dir):
     """schema 版本或标签/别名指纹变化 → 自动全量重建，返回新的 conn。
     @修改记录
-      2026-12-24 | Xing4.1-Preview | DSH | 新建：改 mem_tags.json / 升级脚本不再静默用旧库
+      2026-12-24 | Xing4.1-Preview | WorkBuddy | 新建：改 mem_tags.json / 升级脚本不再静默用旧库
     """
     if read_meta(conn, "schema_version") == SCHEMA_VERSION and \
             read_meta(conn, "tags_hash") == source_fingerprint():
@@ -299,9 +299,10 @@ def build(mem_dir: Path, rebuild=False):
     rebuild=True 先 DROP chunk/posting/manifest 再建表（meta 保留）；
     增量模式清理磁盘已删除文件的块/倒排/manifest，chunk 插入时落 doclen。
     @修改记录
-      2026-12-24 | Xing4.1-Preview | DSH | 建库时写入 schema 版本与 tags/别名指纹，供检索时自检
-      2026-12-31 | qwen4-max | DSH | rebuild 改 DROP 三表再 init_schema；chunk 落 doclen=sum(tf_map)；
+      2026-12-24 | Xing4.1-Preview | WorkBuddy | 建库时写入 schema 版本与 tags/别名指纹，供检索时自检
+      2026-12-31 | qwen4-max | WorkBuddy | rebuild 改 DROP 三表再 init_schema；chunk 落 doclen=sum(tf_map)；
                                        增量清理已删除文件（mtime 自愈的删除分支）
+      2026-12-31 | qwen4-max | WorkBuddy | build 侧 glob→stat 竞态硬化：FileNotFoundError 视为已删除跳过（同 search 型）
     """
     mem_dir.mkdir(parents=True, exist_ok=True)
     conn = connect(mem_dir)
@@ -322,7 +323,11 @@ def build(mem_dir: Path, rebuild=False):
     for p in sorted(mem_dir.glob("*.md")):
         if LOG_RE.match(p.name):
             continue
-        mt = p.stat().st_mtime
+        # glob→stat 间文件可能被删：stat 抛 FileNotFoundError 视为已删除，跳过该文件
+        try:
+            mt = p.stat().st_mtime
+        except FileNotFoundError:
+            continue
         if not rebuild and abs(seen.get(p.name, -1) - mt) < 1:
             skipped += 1
             continue
@@ -372,7 +377,7 @@ def _tokenize(q: str):
     """引号感知分词：闭合 "..." 整体作 phrase 原子，其余按空白切 word；
     未闭合引号并入 word（仍参与后续 OR 切组）。返回 [(kind, value)]，kind∈{phrase,word}。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：算子引号感知分词器
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：算子引号感知分词器
     """
     tokens = []
     i, n = 0, len(q)
@@ -408,7 +413,7 @@ def parse_query(q: str):
     无算子输入原样透传（单组 text==q，不规范化空白）；空组/纯排除组丢弃；
     空短语/孤立 -/首尾连续 OR 忽略；小写 or 走 plain。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：短语/排除/OR 算子解析（引号感知切组）
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：短语/排除/OR 算子解析（引号感知切组）
     """
     tokens = _tokenize(q)
     has_op = ('"' in q
@@ -448,9 +453,11 @@ def parse_query(q: str):
 def _group_passes(agg: str, phrases, excludes) -> bool:
     """父组聚合文本上的短语/排除过滤（均不做别名展开，别名只作用打分文本）。
     短语双通道：去空白子串 OR 单空格扁平子串（大小写不敏感），全部短语须命中；
-    排除：含任一 CJK 走子串、纯 ASCII 走 \\b 词边界，命中任一即剔除。
+    排除：含任一 CJK 走去空白子串（与短语 nospace 同口径，跨换行拆字也能抓到）、
+    纯 ASCII 走 \\b 词边界，命中任一即剔除。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：父组粒度短语双通道/排除过滤
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：父组粒度短语双通道/排除过滤
+      2026-12-31 | qwen4-max | WorkBuddy | CJK 排除改去空白子串通道（对齐设计稿，跨换行拆字块可排除；仅算子路径）
     """
     low = agg.lower()
     nospace = re.sub(r"\s+", "", low)
@@ -467,7 +474,8 @@ def _group_passes(agg: str, phrases, excludes) -> bool:
     for ex in excludes:
         el = ex.lower()
         if re.search(r"[\u4e00-\u9fa5]", ex):
-            if el in low:
+            # 去空白子串：与短语 nospace 通道同口径，「判\n定」跨行拆字也视为命中排除
+            if el in nospace:
                 return False
         elif re.search(r"\b" + re.escape(el) + r"\b", low):
             return False
@@ -480,16 +488,16 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
     在聚合 flatten(heading+所有 body) 上做短语/排除过滤；组内 merge+decay 后跨组按父组 key 取 max，
     再全局 top-k；snippet 用跨组 qraw 拼接（多重集）。无算子单组路径与旧行为逐位一致。
     @修改记录
-      2026-12-24 | Xing4.1-Preview | DSH | 打分换 BM25（k1=1.5,b=0.75）；--file 打分前预过滤；
+      2026-12-24 | Xing4.1-Preview | WorkBuddy | 打分换 BM25（k1=1.5,b=0.75）；--file 打分前预过滤；
                                        多关键词首现跨度≤300 字 ×1.12；续块按父标题合并去重
-      2026-12-31 | qwen4-max | DSH | 新增超长合并块降权（按续块数 1/(1+0.12*n)、下限 0.5），
+      2026-12-31 | qwen4-max | WorkBuddy | 新增超长合并块降权（按续块数 1/(1+0.12*n)、下限 0.5），
                                        降权后按组分数重排再取 top-k
-      2026-12-31 | qwen4-max | DSH | doclen 改读 chunk 表（免每查询全倒排聚合），avgdl 仅统计 doclen>0 保旧域；
+      2026-12-31 | qwen4-max | WorkBuddy | doclen 改读 chunk 表（免每查询全倒排聚合），avgdl 仅统计 doclen>0 保旧域；
                                        maybe_rebuild 后比对 manifest 与磁盘 md（修改/新增/删除），变化即 build(rebuild=False) 再重读连接；
                                        删除降权重排后只写不读的 order 死代码
-      2026-12-31 | qwen4-max | DSH | 多组算子检索（每组 qraw 多重集 + 父组聚合短语/排除过滤 + 组内 decay 后跨组 max）；
+      2026-12-31 | qwen4-max | WorkBuddy | 多组算子检索（每组 qraw 多重集 + 父组聚合短语/排除过滤 + 组内 decay 后跨组 max）；
                                        mtime glob→stat 间文件被删 FileNotFoundError 硬化（视为已删除）
-      2026-12-31 | qwen4-max | DSH | fix-round1：snippet 恢复分数降序 bodies 序（纯查询结果逐字节不变），l0 行序仅作短语/排除匹配聚合副本
+      2026-12-31 | qwen4-max | WorkBuddy | fix-round1：snippet 恢复分数降序 bodies 序（纯查询结果逐字节不变），l0 行序仅作短语/排除匹配聚合副本
     """
     mem_dir = mem_dir or find_mem_dir()
     conn = connect(mem_dir)
@@ -617,7 +625,7 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
 def snippet(body: str, keys, ctx=70, span=220, cap=440):
     """多关键词片段：首个命中为锚、向后覆盖全部命中（上限 cap），前留 ctx。
     @修改记录
-      2026-12-24 | Xing4.1-Preview | DSH | 由「最早命中单窗口 220 字」改为「首命中锚定 + 全命中覆盖」
+      2026-12-24 | Xing4.1-Preview | WorkBuddy | 由「最早命中单窗口 220 字」改为「首命中锚定 + 全命中覆盖」
     """
     flat = re.sub(r"\s+", " ", body).strip()
     low = flat.lower()
@@ -642,7 +650,8 @@ def snippet(body: str, keys, ctx=70, span=220, cap=440):
 def main():
     """CLI 入口：parse_known_args 回收裸 -词（排除算子）进 query，避免 argparse exit 2。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | parse_args→parse_known_args，未知 -词 回收进 query
+      2026-12-31 | qwen4-max | WorkBuddy | parse_args→parse_known_args，未知 -词 回收进 query
+      2026-12-31 | qwen4-max | WorkBuddy | 注释示例 -CDATA 改 -zzqqxx（零行为变化，去项目专名示例）
     """
     ap = argparse.ArgumentParser()
     ap.add_argument("query", nargs="*", help="检索关键词")
@@ -654,7 +663,7 @@ def main():
     ap.add_argument("--stats", action="store_true")
     ap.add_argument("--json", action="store_true")
     a, unknown = ap.parse_known_args()
-    # 回收未知 -词 进 query：裸 -词（如 -CDATA）是排除算子，argparse 会当未知选项 exit 2；
+    # 回收未知 -词 进 query：裸 -词（如 -zzqqxx）是排除算子，argparse 会当未知选项 exit 2；
     # parse_known_args 把它们放进 unknown，这里拼回 query 交给 parse_query 处理。
     if unknown:
         a.query = list(a.query) + unknown

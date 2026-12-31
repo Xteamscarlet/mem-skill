@@ -10,11 +10,13 @@
   短语跨换行（双通道归一）、短语跨续块（父组聚合）、排除清空、排除非存在词不影响、
   词中连字符非排除、容错（空引号/孤立 -/首尾连续 OR）、引号内 OR 字面量（结构）、
   无算子恒等透传、OR 活分支 top1∈相关集、CLI parse_known_args 不 exit 2。
-  另含 snippet 分数序锚定续块（fix-round1 反目标判别：合并组 snippet 须分数降序，非文档行序）。
+  另含 snippet 分数序锚定续块（fix-round1 反目标判别：合并组 snippet 须分数降序，非文档行序）、
+  跨换行CJK排除（「判\n定」拆字块须被去空白子串通道排除，旧原文子串实现必红）。
 @修改记录
-  2026-12-31 | qwen4-max | DSH | 新建：算子红测（合成语料覆盖全部边界性质 + CLI 回收）
-  2026-12-31 | qwen4-max | DSH | fix-round1：连字符串改纯合成 alpha-beta-gamma、恒等串改 盘点 add（零专名）；
+  2026-12-31 | qwen4-max | WorkBuddy | 新建：算子红测（合成语料覆盖全部边界性质 + CLI 回收）
+  2026-12-31 | qwen4-max | WorkBuddy | fix-round1：连字符串改纯合成 alpha-beta-gamma、恒等串改 盘点 add（零专名）；
                                     补 snippet 分数序锚定续块判别断言
+  2026-12-31 | qwen4-max | WorkBuddy | T4 minors：补跨换行CJK排除断言 + split-notes 拆字合成块（TDD 先红）
 """
 import subprocess
 import sys
@@ -36,10 +38,12 @@ def make_corpus(d: Path):
     boundary-notes —— 节内「边界短语\\n命中测试」跨换行；
     judge-notes    —— 仅含「判定」相关块（排除清空/非存在词对照）；
     hyphen-notes   —— 含连字符串 alpha-beta-gamma（词中连字符非排除）；
-    or-alpha/or-beta —— 各含唯一 ASCII 词（OR 活分支相关集）。
+    or-alpha/or-beta —— 各含唯一 ASCII 词（OR 活分支相关集）；
+    split-notes    —— 仅含「判\\n定」跨行拆字块（跨换行CJK排除判别）。
     long-section 由 make_cross_chunk_corpus 单独构造（跨续块短语）。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：算子合成语料
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：算子合成语料
+      2026-12-31 | qwen4-max | WorkBuddy | 补 split-notes 拆字块（标题不含连续「判定」，判别去空白排除通道）
     """
     (d / "boundary-notes.md").write_text(
         "# 边界笔记\n\n## 短语跨行\n这里测试边界短语\n命中测试的跨行匹配。\n",
@@ -55,6 +59,10 @@ def make_corpus(d: Path):
         "# 甲专题\n\n## oralpha 专题\noralpha 唯一标识内容。\n", encoding="utf-8")
     (d / "or-beta.md").write_text(
         "# 乙专题\n\n## orbeta 专题\norbeta 唯一标识内容。\n", encoding="utf-8")
+    # 拆字块：正文仅「判\n定」跨行，标题刻意不含连续「判定」——
+    # 旧实现排除走原文子串抓不到拆字块（必红），去空白通道才能排除
+    (d / "split-notes.md").write_text(
+        "# 拆字笔记\n\n## 拆字样例\n判\n定\n", encoding="utf-8")
 
 
 def make_cross_chunk_corpus(d: Path):
@@ -62,7 +70,7 @@ def make_cross_chunk_corpus(d: Path):
     用 split_chunks 探测填充行数，使短语前半/后半落在不同续块且无单块同时含两者，
     保证「短语必须靠父组聚合才命中」（单块过滤必失败）。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：跨续块短语合成语料（探测填充行数定位块边界）
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：跨续块短语合成语料（探测填充行数定位块边界）
     """
     half1, half2 = "跨块短语前半段", "后半段跨块短语"
     chosen = None
@@ -94,7 +102,7 @@ def make_cross_chunk_corpus(d: Path):
 def check(name, fn):
     """跑单项性质断言，异常转 FAIL（红测期 parse_query 缺失会 AttributeError）。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：单项断言包装（异常转 FAIL 便于红测汇总）
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：单项断言包装（异常转 FAIL 便于红测汇总）
     """
     try:
         ok = fn()
@@ -157,6 +165,13 @@ def main():
             def t_exclude_clear():
                 return ms.search('判定 -判定', 5, None, corpus) == []
             results.append(check("排除清空", t_exclude_clear))
+
+            def t_exclude_cjk_newline():
+                # 跨换行CJK排除：split-notes 拆字块「判\n定」在去空白后含「判定」，
+                # 必须被排除通道剔除；旧实现 el in low 原文子串抓不到 → 本断言红
+                res = ms.search('判定 -判定', 10, None, corpus)
+                return all(r["file"] != "split-notes.md" for r in res)
+            results.append(check("跨换行CJK排除", t_exclude_cjk_newline))
 
             def t_exclude_absent():
                 return bool(ms.search('判定 -zzqqxx', 5, None, corpus))

@@ -14,7 +14,7 @@
 @修改记录
   2026-11-16 | DeepSeek-V4.1-Flash | WorkBuddy | 新建：用例驱动回归，支持 known_fail 与多项目套件
   2026-11-16 | DeepSeek-V4.1-Flash | WorkBuddy | 去掉 --include-logs 透传（开关已砍）
-  2026-12-31 | qwen4-max | DSH | 兼容 files/head_not 用例（pick_suite/need/hit/打印 .get 兜底）；--testcases 贯穿
+  2026-12-31 | qwen4-max | WorkBuddy | 兼容 files/head_not 用例（pick_suite/need/hit/打印 .get 兜底）；--testcases 贯穿
 """
 
 import argparse
@@ -37,7 +37,7 @@ def pick_suite(mem_dir: Path, want=None, testcases=None):
     """按 marker 文件命中数选套件；同分优先 want。testcases 指定用例文件路径（默认同目录）。
     文件集合取 c.get("file")+c.get("files",[]) 并集滤 None（兼容 files-only 用例）。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 文件集合改 file/files 并集滤 None；--testcases 路径贯穿
+      2026-12-31 | qwen4-max | WorkBuddy | 文件集合改 file/files 并集滤 None；--testcases 路径贯穿
     """
     tc_path = Path(testcases) if testcases else HERE / "mem_testcases.json"
     cfg = json.loads(tc_path.read_text(encoding="utf-8"))["suites"]
@@ -61,7 +61,7 @@ def hit(res, case):
     """top-n 命中判定：file 精确等或 files 命中其一；head 为标题须含子串；
     head_not 全称——所有 top-n 标题都不含该子串才成立。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 支持 files（命中其一）与 head_not（全称：所有 top-n 都不含）
+      2026-12-31 | qwen4-max | WorkBuddy | 支持 files（命中其一）与 head_not（全称：所有 top-n 都不含）
     """
     top = res[: case.get("n", 1)]
     hn = case.get("head_not")
@@ -84,7 +84,7 @@ def hit(res, case):
 def main():
     """跑用例回归：--testcases 指定用例文件，兼容 file/files/head/head_not。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | need 改 file/files 并集；打印 .get 兜底；--testcases 贯穿 pick_suite
+      2026-12-31 | qwen4-max | WorkBuddy | need 改 file/files 并集；打印 .get 兜底；--testcases 贯穿 pick_suite
     """
     ap = argparse.ArgumentParser()
     ap.add_argument("--mem", default=None)

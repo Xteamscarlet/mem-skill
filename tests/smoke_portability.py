@@ -6,7 +6,7 @@ stdlib 合成语料。拷到部署目录（与 mem_search.py 同目录）后运�
   python smoke_portability.py
 退出码：0 通过；1 失败。基线（内置表已空）应绿，属护栏测试。
 @修改记录
-  2026-12-31 | qwen4-max | DSH | 新建：可移植性护栏冒烟（内置表空断言 + 通用语料检索）
+  2026-12-31 | qwen4-max | WorkBuddy | 新建：可移植性护栏冒烟（内置表空断言 + 通用语料检索）
 """
 import sys
 import tempfile
@@ -25,7 +25,7 @@ import mem_search as ms  # noqa: E402
 def make_corpus(d: Path):
     """两份通用 md，不含任何项目专名，也不放 mem_tags/mem_alias json。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：合成通用语料
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：合成通用语料
     """
     (d / "alpha-notes.md").write_text(
         "# Alpha\n\n## 部署步骤\n先备份配置，再滚动重启服务，最后核对健康检查。\n", encoding="utf-8")

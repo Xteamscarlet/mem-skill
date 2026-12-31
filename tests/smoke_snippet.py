@@ -8,7 +8,8 @@
 退出码：0 相等 / 1 不等 / 2 参数或环境问题。需新脚本与参照脚本均 jieba=True 同状态。
 参照脚本以 importlib 加载（sys.dont_write_bytecode=True 不污染），各自临时库新鲜建索引。
 @修改记录
-  2026-12-31 | qwen4-max | DSH | 新建：fix-round1 snippet 逐字节对照（参照项目脚本，续块合并纯查询）
+  2026-12-31 | qwen4-max | WorkBuddy | 新建：fix-round1 snippet 逐字节对照（参照项目脚本，续块合并纯查询）
+  2026-12-31 | qwen4-max | WorkBuddy | 补末行换行（POSIX 文本文件卫生，零行为变化）
 """
 import importlib.util
 import json
@@ -30,7 +31,7 @@ import mem_search as ms_new  # noqa: E402
 def load_ref(path: str):
     """以独立模块名加载项目参照脚本，避免与同目录新脚本冲突。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：importlib 加载参照脚本
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：importlib 加载参照脚本
     """
     spec = importlib.util.spec_from_file_location("mem_search_ref", path)
     mod = importlib.util.module_from_spec(spec)

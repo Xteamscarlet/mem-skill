@@ -6,7 +6,7 @@ stdlib 合成语料、零项目专名。拷到部署目录（与 mem_search.py �
 退出码：0 通过；1 失败。
 基线：search 只查 schema/指纹，mtime 增量是死代码 → 编辑用例必失败（红测）。
 @修改记录
-  2026-12-31 | qwen4-max | DSH | 新建：mtime 增量自愈红测（编辑/新增/删除三分支）
+  2026-12-31 | qwen4-max | WorkBuddy | 新建：mtime 增量自愈红测（编辑/新增/删除三分支）
 """
 import os
 import sys
@@ -27,7 +27,7 @@ import mem_search as ms  # noqa: E402
 def make_corpus(d: Path):
     """两份通用 md，不含任何项目专名。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：合成增量自愈语料
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：合成增量自愈语料
     """
     (d / "alpha-notes.md").write_text(
         "# Alpha\n\n## 部署步骤\n先备份配置，再滚动重启服务。\n", encoding="utf-8")
@@ -38,7 +38,7 @@ def make_corpus(d: Path):
 def bump_mtime(p: Path, delta=10.0):
     """把 mtime 前移 delta 秒（远超 build 的 <1s 容差），模拟编辑落盘。
     @修改记录
-      2026-12-31 | qwen4-max | DSH | 新建：mtime bump 工具
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：mtime bump 工具
     """
     st = p.stat()
     os.utime(p, (st.st_atime, st.st_mtime + delta))
