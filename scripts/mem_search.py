@@ -14,7 +14,8 @@
   查询侧保留词类权重：a: 精确符号 > w: 整词 > b: bigram > c: 单字。
   结构加成照旧：标题 ×1.6 / 标签 ×1.25 / 文件名 ×1.15；多关键词首现跨度 ≤300 字再 ×1.12。
 
-自愈：meta 表记 schema 版本 + 标签/别名指纹，任一变化 → 检索时自动全量重建。
+自愈：meta 表记 schema 版本 + 标签/别名指纹，任一变化 → 检索时自动全量重建；
+      md 的 mtime/新增/删除变化 → 检索时自动增量更新（无需手动 --rebuild）。
 
 续块：超长块二次切出的「（续N）」命中时，父块与全部续块按同标题合并为一个结果，
      不再出现「单命中续块、上下文残缺」的孤儿命中。
@@ -34,6 +35,8 @@ jieba：可选依赖。装了用真分词（长中文串切词补 w: 项），�
                                        jieba 可选分词；多关键词邻近加成
   2026-12-31 | qwen4-max | DSH | 对齐超长合并块降权（1/(1+0.12*n)、下限 0.5、降权后按组重排）；
                                        内置标签/别名外置 mem_tags.json/mem_alias.json（脚本零项目专名）；SCHEMA_VERSION 升 4
+  2026-12-31 | qwen4-max | DSH | doclen 落 chunk 表（schema5）消掉每查询全倒排聚合，avgdl 仅统计 doclen>0 保旧域；
+                                       修复 mtime 增量自愈死代码（search 比对 manifest 与磁盘 md，变化即增量更新）
 """
 
 import argparse
@@ -63,7 +66,7 @@ HERE = Path(__file__).resolve().parent
 LOG_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
 MAX_CHUNK = 1800  # 单块字符上限，超长按行二次切分（行号仍准确）
 DB_OVERRIDE = None  # 由 --db 设置；非空时索引写到该路径
-SCHEMA_VERSION = "4"  # 打分/分词/指纹逻辑变更时 +1；旧库检索时自动重建
+SCHEMA_VERSION = "5"  # 打分/分词/指纹逻辑变更时 +1；旧库检索时自动重建
 K1, B = 1.5, 0.75  # BM25 参数（tf 饱和 + 长度归一化）
 PROX_SPAN, PROX_BONUS = 300, 1.12  # 多关键词首现跨度 ≤300 字 → 乘性加成
 MERGE_DECAY_K, MERGE_MIN_FACTOR = 0.12, 0.5  # 超长合并块降权：每多 1 个续块按 1/(1+k*n) 降权，下限 0.5
@@ -231,11 +234,16 @@ def db_path(mem_dir: Path) -> Path:
 
 
 def init_schema(conn):
+    """建表：chunk 含 doclen（块词项总数，建库时落表，检索免全倒排聚合）。
+    @修改记录
+      2026-12-31 | qwen4-max | DSH | chunk 表加 doclen INTEGER NOT NULL DEFAULT 0（schema5）
+    """
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS chunk(
             id INTEGER PRIMARY KEY, file TEXT, heading TEXT,
-            l0 INTEGER, l1 INTEGER, body TEXT, tags TEXT);
+            l0 INTEGER, l1 INTEGER, body TEXT, tags TEXT,
+            doclen INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS posting(
             term TEXT, cid INTEGER, tf INTEGER, PRIMARY KEY(term, cid));
         CREATE INDEX IF NOT EXISTS ix_post_term ON posting(term);
@@ -285,17 +293,28 @@ def maybe_rebuild(conn, mem_dir):
 
 def build(mem_dir: Path, rebuild=False):
     """建/增量更新索引。逐日日志（YYYY-MM-DD.md）永不入索引（2026-11-16 用户定）。
+    rebuild=True 先 DROP chunk/posting/manifest 再建表（meta 保留）；
+    增量模式清理磁盘已删除文件的块/倒排/manifest，chunk 插入时落 doclen。
     @修改记录
       2026-12-24 | Xing4.1-Preview | DSH | 建库时写入 schema 版本与 tags/别名指纹，供检索时自检
+      2026-12-31 | qwen4-max | DSH | rebuild 改 DROP 三表再 init_schema；chunk 落 doclen=sum(tf_map)；
+                                       增量清理已删除文件（mtime 自愈的删除分支）
     """
     mem_dir.mkdir(parents=True, exist_ok=True)
     conn = connect(mem_dir)
-    init_schema(conn)
     if rebuild:
-        conn.executescript("DELETE FROM chunk; DELETE FROM posting; DELETE FROM manifest;")
+        conn.executescript("DROP TABLE IF EXISTS chunk; DROP TABLE IF EXISTS posting; DROP TABLE IF EXISTS manifest;")
+    init_schema(conn)
 
     tags_map = load_tags(mem_dir)
     seen = {r[0]: r[1] for r in conn.execute("SELECT file, mtime FROM manifest")}
+    # 增量自愈删除分支：磁盘上已不存在的 md，其块/倒排/manifest 一并清掉
+    on_disk = {p.name for p in mem_dir.glob("*.md") if not LOG_RE.match(p.name)}
+    for fname in seen:
+        if fname not in on_disk:
+            conn.execute("DELETE FROM posting WHERE cid IN (SELECT id FROM chunk WHERE file=?)", (fname,))
+            conn.execute("DELETE FROM chunk WHERE file=?", (fname,))
+            conn.execute("DELETE FROM manifest WHERE file=?", (fname,))
     added = skipped = 0
     for p in sorted(mem_dir.glob("*.md")):
         if LOG_RE.match(p.name):
@@ -310,13 +329,14 @@ def build(mem_dir: Path, rebuild=False):
         conn.execute("DELETE FROM chunk WHERE file=?", (p.name,))
         n = 0
         for heading, l0, l1, body in split_chunks(text):
-            cur = conn.execute(
-                "INSERT INTO chunk(file, heading, l0, l1, body, tags) VALUES(?,?,?,?,?,?)",
-                (p.name, heading, l0, l1, body, tags))
-            cid = cur.lastrowid
             # 只索引正文+标题：tags 只用于查询时的 ×1.25 加成，拼进倒排会把
             # 标签词变成全文件每块都有的通用词，df 污染、idf 趋零（2026-12-24 实测回归用例的根因）
-            for t, f in terms_of(body + "\n" + heading).items():
+            tf_map = terms_of(body + "\n" + heading)
+            cur = conn.execute(
+                "INSERT INTO chunk(file, heading, l0, l1, body, tags, doclen) VALUES(?,?,?,?,?,?,?)",
+                (p.name, heading, l0, l1, body, tags, sum(tf_map.values())))
+            cid = cur.lastrowid
+            for t, f in tf_map.items():
                 conn.execute("INSERT OR REPLACE INTO posting VALUES(?,?,?)", (t, cid, f))
             n += 1
         conn.execute("INSERT OR REPLACE INTO manifest VALUES(?,?,?)", (p.name, mt, n))
@@ -352,6 +372,9 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
                                        多关键词首现跨度≤300 字 ×1.12；续块按父标题合并去重
       2026-12-31 | qwen4-max | DSH | 新增超长合并块降权（按续块数 1/(1+0.12*n)、下限 0.5），
                                        降权后按组分数重排再取 top-k
+      2026-12-31 | qwen4-max | DSH | doclen 改读 chunk 表（免每查询全倒排聚合），avgdl 仅统计 doclen>0 保旧域；
+                                       maybe_rebuild 后比对 manifest 与磁盘 md（修改/新增/删除），变化即 build(rebuild=False) 再重读连接；
+                                       删除降权重排后只写不读的 order 死代码
     """
     mem_dir = mem_dir or find_mem_dir()
     conn = connect(mem_dir)
@@ -362,13 +385,24 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
         conn = connect(mem_dir)
         init_schema(conn)
     conn = maybe_rebuild(conn, mem_dir)
+    # mtime 增量自愈：manifest 与磁盘 md 比对（修改/新增/删除），有变化增量更新后重读连接；
+    # 容差与 build 的跳过判据一致（<1s 视为未变）；schema/指纹仍由 maybe_rebuild 管
+    disk = {p.name: p.stat().st_mtime for p in mem_dir.glob("*.md") if not LOG_RE.match(p.name)}
+    seen = {r[0]: r[1] for r in conn.execute("SELECT file, mtime FROM manifest")}
+    if set(disk) != set(seen) or any(abs(disk[f] - seen[f]) >= 1 for f in disk):
+        conn.close()
+        build(mem_dir, rebuild=False)
+        conn = connect(mem_dir)
+        init_schema(conn)
     n_docs = conn.execute("SELECT COUNT(*) FROM chunk").fetchone()[0] or 1
     qt = query_terms(q, load_alias())
     if not qt:
         conn.close()
         return []
-    doclen = {cid: s for cid, s in conn.execute("SELECT cid, SUM(tf) FROM posting GROUP BY cid")}
-    avgdl = (sum(doclen.values()) / len(doclen)) if doclen else 1.0
+    doclen = {cid: dl for cid, dl in conn.execute("SELECT id, doclen FROM chunk")}
+    # avgdl 仅统计 doclen>0 的块：保旧「有倒排的块」统计域（零词块旧口径不进 GROUP BY），分数逐位不变
+    pos = [dl for dl in doclen.values() if dl > 0]
+    avgdl = (sum(pos) / len(pos)) if pos else 1.0
     cand = None
     if only_file:  # --file 打分前预过滤：只给目标文件的块打分，top-k 不再被其他文件挤占
         cand = {r[0] for r in conn.execute(
@@ -410,13 +444,12 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
     conn.close()
     scored.sort(reverse=True, key=lambda x: x[0])
     # 续块合并：同 file + 同父标题（去掉「（续N）」后缀）的块合成一条，取组内最高分
-    groups, order = {}, []
+    groups = {}
     for sc, f, head, l0, l1, body in scored:
         key = (f, RE_CONT.sub("", head))
         if key not in groups:
             groups[key] = {"score": sc, "file": f, "heading": RE_CONT.sub("", head),
                            "l0": l0, "l1": l1, "bodies": [body], "merged": 0}
-            order.append(key)
         else:
             g = groups[key]
             g["merged"] += 1
