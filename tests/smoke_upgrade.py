@@ -23,6 +23,7 @@ close 纪律：每个 TemporaryDirectory 的 finally 中先 close_connections �
 退出码：0 全过 / 1 有失败 / 2 参数或环境问题。
 @修改记录
   2026-12-31 | qwen4-max | WorkBuddy | 新建：升级双分支守卫（schema 版本 + tags_hash 指纹）+ 跨脚本 schema5→6 升级序列
+  2026-12-31 | qwen4-max | WorkBuddy | T3 评审 Minor#1：REBUILD_NOTICE 文案钉点（含关键子串「自动全量重建」，防常量值被整体改写而断言同源失效）
 """
 import contextlib
 import importlib.util
@@ -51,6 +52,10 @@ if not isinstance(NOTICE, str) or not NOTICE:
     print("FAIL[前置]: mem_search 缺少模块级常量 REBUILD_NOTICE（str 且非空）")
     sys.exit(1)
 REBUILD_MARK = NOTICE
+if "自动全量重建" not in NOTICE:
+    # 文案钉点（T3 评审 Minor#1）：断言与被断言同源，须另钉关键子串，防常量值被整体改写而全绿
+    print("FAIL[前置]: REBUILD_NOTICE 文案缺关键子串「自动全量重建」")
+    sys.exit(1)
 TAGS_JSON = {"alpha-notes.md": "甲标签 alpha beta 笔记"}
 ALIAS_JSON = {"甲": ["alpha"]}
 
