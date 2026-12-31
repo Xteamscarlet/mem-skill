@@ -16,9 +16,10 @@
   2026-12-31 | qwen4-max | WorkBuddy | 新建：算子红测（合成语料覆盖全部边界性质 + CLI 回收）
   2026-12-31 | qwen4-max | WorkBuddy | fix-round1：连字符串改纯合成 alpha-beta-gamma、恒等串改 盘点 add（零专名）；
                                     补 snippet 分数序锚定续块判别断言
-      2026-12-31 | qwen4-max | WorkBuddy | T4 minors：补跨换行CJK排除断言 + split-notes 拆字合成块（TDD 先红）
-      2026-12-31 | qwen4-max | WorkBuddy | finally 中在 TemporaryDirectory 清理前调用 ms.close_connections() 释放文件锁
-    """
+  2026-12-31 | qwen4-max | WorkBuddy | T4 minors：补跨换行CJK排除断言 + split-notes 拆字合成块（TDD 先红）
+  2026-12-31 | qwen4-max | WorkBuddy | finally 中在 TemporaryDirectory 清理前调用 ms.close_connections() 释放文件锁
+  2026-12-31 | qwen4-max | WorkBuddy | T1 评审 Minor#3：模块级 @修改记录 各行缩进恢复为 2 空格（仅排版，零行为变化）
+"""
 import subprocess
 import sys
 import tempfile

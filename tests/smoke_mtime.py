@@ -6,9 +6,10 @@ stdlib 合成语料、零项目专名。拷到部署目录（与 mem_search.py �
 退出码：0 通过；1 失败。
 基线：search 只查 schema/指纹，mtime 增量是死代码 → 编辑用例必失败（红测）。
 @修改记录
-      2026-12-31 | qwen4-max | WorkBuddy | 新建：mtime 增量自愈红测（编辑/新增/删除三分支）
-      2026-12-31 | qwen4-max | WorkBuddy | finally 中在 TemporaryDirectory 清理前调用 ms.close_connections() 释放文件锁
-    """
+  2026-12-31 | qwen4-max | WorkBuddy | 新建：mtime 增量自愈红测（编辑/新增/删除三分支）
+  2026-12-31 | qwen4-max | WorkBuddy | finally 中在 TemporaryDirectory 清理前调用 ms.close_connections() 释放文件锁
+  2026-12-31 | qwen4-max | WorkBuddy | T1 评审 Minor#3：模块级 @修改记录 各行缩进统一为 2 空格（仅排版，零行为变化）
+"""
 import os
 import sys
 import tempfile

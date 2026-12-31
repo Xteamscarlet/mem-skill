@@ -10,6 +10,7 @@
 @修改记录
   2026-12-31 | qwen4-max | WorkBuddy | 新建：fix-round1 snippet 逐字节对照（参照项目脚本，续块合并纯查询）
   2026-12-31 | qwen4-max | WorkBuddy | 补末行换行（POSIX 文本文件卫生，零行为变化）
+  2026-12-31 | qwen4-max | WorkBuddy | 冻结参照无连接缓存，finally 以 getattr 防御释放其连接（有 _CONN 才逐个关闭，无则 no-op）
 """
 import importlib.util
 import json
@@ -86,7 +87,13 @@ def main():
                 ok = False
         finally:
             ms_new.close_connections()
+            # 冻结参照无 close_connections API：getattr 防御；其连接缓存在 _CONN 中时逐个关闭（ms:506/524 曾遗留），否则 no-op
             getattr(ms_ref, "close_connections", lambda: None)()
+            for _c in list(getattr(ms_ref, "_CONN", {}).values()):
+                try:
+                    _c.close()
+                except Exception:
+                    pass
             ms_new.DB_OVERRIDE = None
             ms_ref.DB_OVERRIDE = None
     print("snippet 对照冒烟：" + ("全部通过" if ok else "有失败"))

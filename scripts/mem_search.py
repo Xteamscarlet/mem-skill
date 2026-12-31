@@ -42,6 +42,11 @@ jieba：可选依赖。装了用真分词（长中文串切词补 w: 项），�
                                         CLI parse_known_args 回收裸 -词；mtime glob→stat 间文件被删 FileNotFoundError 硬化
   2026-12-31 | qwen4-max | WorkBuddy | 连接复用缓存（_CONN/close_connections/atexit）+ schema_version 命中跳过 init_schema；
                                        移除重复 conn.close() 与冗余 init_schema；posting/chunk 改 _in_chunks(900) 批量 IN 消 N+1
+      2026-12-31 | qwen4-max | WorkBuddy | 归一化预计算（schema6）：chunk 落三小写域列 body_ns/body_fl/body_low
+                                       （先 lower 再归一化），父组聚合改小写域拼接、_group_passes 改五参、邻近加成用存储 body_low
+      2026-12-31 | qwen4-max | WorkBuddy | T2 自清：删 h_real 第 6 参与 _fix_blank_heading（search 中不可达的死代码）；
+                                       删 HEADING_FALLBACK/stored_heading 占位往返（简报/plan/spec 均未要求，且 BASE 的
+                                       heading 空串口径已与冻结参照逐字一致）；split_chunks/build/标题加成回到 BASE 语义；注释如实
 """
 
 import argparse
@@ -72,7 +77,7 @@ HERE = Path(__file__).resolve().parent
 LOG_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
 MAX_CHUNK = 1800  # 单块字符上限，超长按行二次切分（行号仍准确）
 DB_OVERRIDE = None  # 由 --db 设置；非空时索引写到该路径
-SCHEMA_VERSION = "5"  # 打分/分词/指纹逻辑变更时 +1；旧库检索时自动重建
+SCHEMA_VERSION = "6"  # 打分/分词/指纹逻辑变更时 +1；旧库检索时自动重建（6=chunk 三小写域列）
 K1, B = 1.5, 0.75  # BM25 参数（tf 饱和 + 长度归一化）
 PROX_SPAN, PROX_BONUS = 300, 1.12  # 多关键词首现跨度 ≤300 字 → 乘性加成
 MERGE_DECAY_K, MERGE_MIN_FACTOR = 0.12, 0.5  # 超长合并块降权：每多 1 个续块按 1/(1+k*n) 降权，下限 0.5
@@ -198,7 +203,12 @@ def terms_of(text: str) -> dict:
 
 
 def split_chunks(text: str):
-    """按 ## 切块；超长块按行二次切分。返回 [(heading, line_start, line_end, body)]。"""
+    """按 ## 切块；超长块按行二次切分。返回 [(heading, line_start, line_end, body)]。
+    空标题行（「##」「## 」「##\\t」）经 lstrip('# ') 后为空串 → 标题即空串，与冻结参照逐字一致；
+    下游 build/search 全程按空串处理（空串无标题词、不计标题加成、父组聚合为 "\\n"+正文），口径不变。
+    @修改记录
+      2026-12-31 | qwen4-max | WorkBuddy | T2：注释如实——空标题行块的标题即空串（与冻结参照逐字一致，不引入占位串）
+    """
     lines = text.splitlines()
     heads = [(i, l.strip()) for i, l in enumerate(lines) if l.startswith("## ")]
     raw = []
@@ -209,6 +219,8 @@ def split_chunks(text: str):
             raw.append(("（导言）", 0, heads[0][0]))
         for idx, (ln, _h) in enumerate(heads):
             end = heads[idx + 1][0] if idx + 1 < len(heads) else len(lines)
+            # 空标题行「##」/「## 」/「##\t」：lstrip('# ') 得空串 → 标题即空串，与冻结参照逐字一致。
+            # 行号的 lstrip('# ') 剥空格怪癖刻意保留不改
             raw.append((lines[ln].lstrip("# ").strip(), ln, end))
 
     out = []
@@ -283,16 +295,21 @@ def _in_chunks(items, size=900):
 
 
 def init_schema(conn):
-    """建表：chunk 含 doclen（块词项总数，建库时落表，检索免全倒排聚合）。
+    """建表：chunk 含 doclen（块词项总数，建库时落表，检索免全倒排聚合）
+    与三小写域归一化列 body_ns/body_fl/body_low（建库时按「先 lower 再归一化」落表，
+    检索时父组聚合直接拼接、免逐块 regex）。
     @修改记录
       2026-12-31 | qwen4-max | WorkBuddy | chunk 表加 doclen INTEGER NOT NULL DEFAULT 0（schema5）
+      2026-12-31 | qwen4-max | WorkBuddy | chunk 表加 body_ns/body_fl/body_low TEXT NOT NULL DEFAULT ''（schema6）
     """
     conn.executescript(
         """
         CREATE TABLE IF NOT EXISTS chunk(
             id INTEGER PRIMARY KEY, file TEXT, heading TEXT,
             l0 INTEGER, l1 INTEGER, body TEXT, tags TEXT,
-            doclen INTEGER NOT NULL DEFAULT 0);
+            doclen INTEGER NOT NULL DEFAULT 0,
+            body_ns TEXT NOT NULL DEFAULT '', body_fl TEXT NOT NULL DEFAULT '',
+            body_low TEXT NOT NULL DEFAULT '');
         CREATE TABLE IF NOT EXISTS posting(
             term TEXT, cid INTEGER, tf INTEGER, PRIMARY KEY(term, cid));
         CREATE INDEX IF NOT EXISTS ix_post_term ON posting(term);
@@ -343,13 +360,14 @@ def maybe_rebuild(conn, mem_dir):
 def build(mem_dir: Path, rebuild=False):
     """建/增量更新索引。逐日日志（YYYY-MM-DD.md）永不入索引（2026-11-16 用户定）。
     rebuild=True 先 DROP chunk/posting/manifest 再建表（meta 保留）；
-    增量模式清理磁盘已删除文件的块/倒排/manifest，chunk 插入时落 doclen。
+    增量模式清理磁盘已删除文件的块/倒排/manifest，chunk 插入时落 doclen 与三小写域归一化列。
     @修改记录
       2026-12-24 | Xing4.1-Preview | WorkBuddy | 建库时写入 schema 版本与 tags/别名指纹，供检索时自检
       2026-12-31 | qwen4-max | WorkBuddy | rebuild 改 DROP 三表再 init_schema；chunk 落 doclen=sum(tf_map)；
                                        增量清理已删除文件（mtime 自愈的删除分支）
       2026-12-31 | qwen4-max | WorkBuddy | build 侧 glob→stat 竞态硬化：FileNotFoundError 视为已删除跳过（同 search 型）
       2026-12-31 | qwen4-max | WorkBuddy | 移除末尾 conn.close() 以复用缓存连接（保留 commit）
+      2026-12-31 | qwen4-max | WorkBuddy | chunk INSERT 增落三小写域列：先 body.lower() 再去空白 / 扁平+strip / 原样（schema6）
     """
     mem_dir.mkdir(parents=True, exist_ok=True)
     conn = connect(mem_dir)
@@ -386,10 +404,18 @@ def build(mem_dir: Path, rebuild=False):
         for heading, l0, l1, body in split_chunks(text):
             # 只索引正文+标题：tags 只用于查询时的 ×1.25 加成，拼进倒排会把
             # 标签词变成全文件每块都有的通用词，df 污染、idf 趋零（2026-12-24 实测回归用例的根因）
+            # 空标题行（「## 」）的 heading 即空串，故索引文本为 body+"\n"+""（倒排/doclen 与旧口径一致）
             tf_map = terms_of(body + "\n" + heading)
+            # 归一化预计算（schema6）：先 lower 再归一化（硬裁定——「先拼后 lower」在块尾 Σ 跨块时不等价），
+            # 三列均为小写域，检索时直接拼接，免逐块 regex
+            body_low = body.lower()
+            body_ns = re.sub(r"\s+", "", body_low)
+            body_fl = re.sub(r"\s+", " ", body_low).strip()
             cur = conn.execute(
-                "INSERT INTO chunk(file, heading, l0, l1, body, tags, doclen) VALUES(?,?,?,?,?,?,?)",
-                (p.name, heading, l0, l1, body, tags, sum(tf_map.values())))
+                "INSERT INTO chunk(file, heading, l0, l1, body, tags, doclen, body_ns, body_fl, body_low) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (p.name, heading, l0, l1, body, tags, sum(tf_map.values()),
+                 body_ns, body_fl, body_low))
             cid = cur.lastrowid
             for t, f in tf_map.items():
                 conn.execute("INSERT OR REPLACE INTO posting VALUES(?,?,?)", (t, cid, f))
@@ -496,34 +522,37 @@ def parse_query(q: str):
     return groups
 
 
-def _group_passes(agg: str, phrases, excludes) -> bool:
-    """父组聚合文本上的短语/排除过滤（均不做别名展开，别名只作用打分文本）。
+def _group_passes(agg_ns: str, agg_fl: str, agg_low: str, phrases, excludes) -> bool:
+    """父组聚合上的短语/排除过滤（均不做别名展开，别名只作用打分文本）。
+    五参（schema6）：agg_ns=父组小写域去空白拼接、agg_fl=父组小写域单空格扁平、agg_low=父组原文小写，
+    三者由 search 按「每段先 lower 再归一化」拼出，本函数不再对正文做 regex。
     短语双通道：去空白子串 OR 单空格扁平子串（大小写不敏感），全部短语须命中；
     排除：含任一 CJK 走去空白子串（与短语 nospace 同口径，跨换行拆字也能抓到）、
-    纯 ASCII 走 \\b 词边界，命中任一即剔除。
+    纯 ASCII 走 \b 词边界，命中任一即剔除。
+    空标题行块的 heading 即空串，故三域按 "" + "\n" + 正文构造，与冻结参照的
+    agg = heading + "\n" + "\n".join(bodies) 逐字相同；三域整体与旧「整段 lower → sub」顺序
+    逐字相等，故匹配判定与旧式实现等价（差分守卫见 tests/smoke_norm.py）。
     @修改记录
       2026-12-31 | qwen4-max | WorkBuddy | 新建：父组粒度短语双通道/排除过滤
       2026-12-31 | qwen4-max | WorkBuddy | CJK 排除改去空白子串通道（对齐设计稿，跨换行拆字块可排除；仅算子路径）
+      2026-12-31 | qwen4-max | WorkBuddy | 改五参 (agg_ns, agg_fl, agg_low, phrases, excludes)：三小写域由 chunk 预计算列拼出，正文零 regex
     """
-    low = agg.lower()
-    nospace = re.sub(r"\s+", "", low)
-    flat = re.sub(r"\s+", " ", low)
     for ph in phrases:
         pl = ph.lower()
         ph_ns = re.sub(r"\s+", "", pl)
         ph_fl = re.sub(r"\s+", " ", pl).strip()
         if not ph_ns:
             continue
-        if ph_ns in nospace or (ph_fl and ph_fl in flat):
+        if ph_ns in agg_ns or (ph_fl and ph_fl in agg_fl):
             continue
         return False
     for ex in excludes:
         el = ex.lower()
         if re.search(r"[\u4e00-\u9fa5]", ex):
             # 去空白子串：与短语 nospace 通道同口径，「判\n定」跨行拆字也视为命中排除
-            if el in nospace:
+            if el in agg_ns:
                 return False
-        elif re.search(r"\b" + re.escape(el) + r"\b", low):
+        elif re.search(r"\b" + re.escape(el) + r"\b", agg_low):
             return False
     return True
 
@@ -531,7 +560,7 @@ def _group_passes(agg: str, phrases, excludes) -> bool:
 def search(q: str, k=5, only_file=None, mem_dir=None):
     """BM25 检索 + 结构/邻近加成 + 续块合并 + 算子过滤；返回 [{score,file,heading,l0,l1,snippet}]。
     多组（OR）：每组用自己的 qraw（多重集）打分与结构/邻近加成；先按 (file,父标题) 聚合续块，
-    在聚合 flatten(heading+所有 body) 上做短语/排除过滤；组内 merge+decay 后跨组按父组 key 取 max，
+    在父组小写域聚合（heading+所有 body，块级归一化列拼接）上做短语/排除过滤；组内 merge+decay 后跨组按父组 key 取 max，
     再全局 top-k；snippet 用跨组 qraw 拼接（多重集）。无算子单组路径与旧行为逐位一致。
     @修改记录
       2026-12-24 | Xing4.1-Preview | WorkBuddy | 打分换 BM25（k1=1.5,b=0.75）；--file 打分前预过滤；
@@ -546,6 +575,8 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
       2026-12-31 | qwen4-max | WorkBuddy | fix-round1：snippet 恢复分数降序 bodies 序（纯查询结果逐字节不变），l0 行序仅作短语/排除匹配聚合副本
       2026-12-31 | qwen4-max | WorkBuddy | 复用缓存连接（删 conn.close() 与显式 init_schema/重连）；
                                        posting/chunk 改 _in_chunks(900) 批量 IN 消 N+1，保持 scores 插入序与打分公式逐字不变
+      2026-12-31 | qwen4-max | WorkBuddy | chunk SELECT 扩三小写域列，parts 携带 (l0, body, ns, fl, low)；
+                                       父组聚合改小写域拼接 + _group_passes 五参；邻近加成用存储 body_low；bodies 分数序不动
     """
     mem_dir = mem_dir or find_mem_dir()
     conn = connect(mem_dir)
@@ -616,15 +647,17 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
         for batch in _in_chunks(ids, 900):
             ph = ",".join("?" * len(batch))
             for row in conn.execute(
-                    f"SELECT id, file, heading, l0, l1, body, tags FROM chunk WHERE id IN ({ph})", tuple(batch)):
+                    f"SELECT id, file, heading, l0, l1, body, tags, body_ns, body_fl, body_low "
+                    f"FROM chunk WHERE id IN ({ph})", tuple(batch)):
                 rows_map[row[0]] = row[1:]
         scored = []
         for cid, d in scores.items():
             row = rows_map.get(cid)
             if not row:
                 continue
-            f, head, l0, l1, body, tags = row
+            f, head, l0, l1, body, tags, body_ns, body_fl, body_low = row
             mult = 1.0
+            # 空标题行块的 head 为空串，空串不含任何词项 → 自然不计标题加成（与旧口径一致）
             if any(x and x in head.lower() for x in qraw):
                 mult *= 1.6
             if tags and any(x and x in tags.lower() for x in qraw):
@@ -632,36 +665,45 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
             if any(x and x in f.lower() for x in qraw):
                 mult *= 1.15
             if len(qraw) >= 2:  # 多关键词邻近加成：各词首现跨度小 → 更可能是同一处事实
-                low = body.lower()
+                low = body_low  # 存储的小写正文（与旧 body.lower() 逐块同式），免每块 lower
                 ps = [low.find(x.lower()) for x in qraw if x]
                 if all(p >= 0 for p in ps) and max(ps) - min(ps) <= PROX_SPAN:
                     mult *= PROX_BONUS
-            scored.append((d * mult, f, head, l0, l1, body))
+            scored.append((d * mult, f, head, l0, l1, body, body_ns, body_fl, body_low))
         scored.sort(reverse=True, key=lambda x: x[0])
         # 续块合并：同 file + 同父标题（去掉「（续N）」后缀）的块合成一条，取组内最高分
         ggroups = {}
-        for sc, f, head, l0, l1, body in scored:
+        for sc, f, head, l0, l1, body, body_ns, body_fl, body_low in scored:
             key = (f, RE_CONT.sub("", head))
             if key not in ggroups:
                 ggroups[key] = {"score": sc, "file": f, "heading": RE_CONT.sub("", head),
-                                "l0": l0, "l1": l1, "parts": [(l0, body)], "merged": 0}
+                                "l0": l0, "l1": l1, "parts": [(l0, body, body_ns, body_fl, body_low)], "merged": 0}
             else:
                 gg = ggroups[key]
                 gg["merged"] += 1
                 gg["l1"] = max(gg["l1"], l1)
-                gg["parts"].append((l0, body))
+                gg["parts"].append((l0, body, body_ns, body_fl, body_low))
                 gg["score"] = max(gg["score"], sc)
         # 组内降权（1/(1+k*续块数)、下限 MERGE_MIN_FACTOR）后，在父组聚合文本上做短语/排除过滤，
         # 存活组跨组按父组 key 取 max（不能沿用合并前未降权的 max 分顺序直接截断）
         for key, gg in ggroups.items():
             # snippet 保留分数降序收集序（与项目参照逐字节一致，头号反目标「纯查询结果逐位不变」）；
             # 短语/排除匹配另用文档行序 l0 副本（跨续块短语须按行序连续才命中，分数序会颠倒父/续块前后）
-            gg["bodies"] = [b for _, b in gg["parts"]]
-            doc_bodies = [b for _, b in sorted(gg["parts"], key=lambda x: x[0])]
+            gg["bodies"] = [p[1] for p in gg["parts"]]  # 分数序收集序，仅供 snippet，不得改动
+            doc_parts = sorted(gg["parts"], key=lambda x: x[0])  # 文档行序，仅供短语/排除匹配
             factor = max(MERGE_MIN_FACTOR, 1.0 / (1.0 + MERGE_DECAY_K * gg["merged"]))
             gg["score"] = round(gg["score"] * factor, 4)
-            agg = gg["heading"] + "\n" + "\n".join(doc_bodies)
-            if not _group_passes(agg, g["phrases"], g["excludes"]):
+            # 父组聚合改小写域拼接（每段先 lower 再归一化）：h_* 仅标题做一次，正文用落库列，零正文 regex；
+            # 与旧「整段 lower → sub」在 agg_ns / agg_fl(去两端空白) / agg_low 上逐字相等。
+            # 空标题行块的 heading 即空串，此处按 "" + "\n" + 正文构造，与冻结参照的
+            # agg = heading + "\n" + "\n".join(bodies) 逐字相同（返回 heading 亦为空串）
+            h_low = gg["heading"].lower()
+            h_ns = re.sub(r"\s+", "", h_low)
+            h_fl = re.sub(r"\s+", " ", h_low).strip()
+            agg_ns = h_ns + "".join(p[2] for p in doc_parts)
+            agg_fl = " ".join(x for x in [h_fl] + [p[3] for p in doc_parts] if x)
+            agg_low = (gg["heading"] + "\n" + "\n".join(p[1] for p in doc_parts)).lower()
+            if not _group_passes(agg_ns, agg_fl, agg_low, g["phrases"], g["excludes"]):
                 continue
             if key not in cross or gg["score"] > cross[key]["score"]:
                 cross[key] = gg

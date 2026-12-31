@@ -6,9 +6,10 @@ stdlib 合成语料。拷到部署目录（与 mem_search.py 同目录）后运�
   python smoke_portability.py
 退出码：0 通过；1 失败。基线（内置表已空）应绿，属护栏测试。
 @修改记录
-      2026-12-31 | qwen4-max | WorkBuddy | 新建：可移植性护栏冒烟（内置表空断言 + 通用语料检索）
-      2026-12-31 | qwen4-max | WorkBuddy | finally 中在 TemporaryDirectory 清理前调用 ms.close_connections() 释放文件锁
-    """
+  2026-12-31 | qwen4-max | WorkBuddy | 新建：可移植性护栏冒烟（内置表空断言 + 通用语料检索）
+  2026-12-31 | qwen4-max | WorkBuddy | finally 中在 TemporaryDirectory 清理前调用 ms.close_connections() 释放文件锁
+  2026-12-31 | qwen4-max | WorkBuddy | T1 评审 Minor#3：模块级 @修改记录 各行缩进统一为 2 空格（仅排版，零行为变化）
+"""
 import sys
 import tempfile
 from pathlib import Path

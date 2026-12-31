@@ -13,6 +13,7 @@
 参照脚本以 importlib 加载（sys.dont_write_bytecode=True 不污染），各自临时库新鲜建索引。
 @修改记录
   2026-12-31 | qwen4-max | WorkBuddy | 新建：算子全结果逐位对照 + OR 同分 tie + 未定义域行为守卫（T1 回归锚）
+  2026-12-31 | qwen4-max | WorkBuddy | 冻结参照无连接缓存，finally 以 getattr 防御释放其连接（有 _CONN 才逐个关闭，无则 no-op）
 """
 import importlib.util
 import json
@@ -152,7 +153,13 @@ def main():
                 print("提示：corpus_dir 未匹配 mem_testcases.json 套件，跳过套件段，继续合成段")
         finally:
             ms_new.close_connections()
+            # 冻结参照无 close_connections API：getattr 防御；其连接缓存在 _CONN 中时逐个关闭（ms:506/524 曾遗留），否则 no-op
             getattr(ms_ref, "close_connections", lambda: None)()
+            for _c in list(getattr(ms_ref, "_CONN", {}).values()):
+                try:
+                    _c.close()
+                except Exception:
+                    pass
             ms_new.DB_OVERRIDE = None
             ms_ref.DB_OVERRIDE = None
 
@@ -203,7 +210,13 @@ def main():
                     ok = False
         finally:
             ms_new.close_connections()
+            # 冻结参照无 close_connections API：getattr 防御；其连接缓存在 _CONN 中时逐个关闭（ms:506/524 曾遗留），否则 no-op
             getattr(ms_ref, "close_connections", lambda: None)()
+            for _c in list(getattr(ms_ref, "_CONN", {}).values()):
+                try:
+                    _c.close()
+                except Exception:
+                    pass
             ms_new.DB_OVERRIDE = None
             ms_ref.DB_OVERRIDE = None
 

@@ -9,8 +9,11 @@
 （不数 executescript / commit，不用 trace callback）；纯关键词单组 ≤12、OR 双组 ≤16。
 @修改记录
   2026-12-31 | qwen4-max | WorkBuddy | 新建：sqlcount/_in_chunks/批量逐条等价/LOG_RE 三重+分批守卫（T1 TDD 红测）
+  2026-12-31 | qwen4-max | WorkBuddy | T1 评审 Minor#2/#3/#4：内联参考重连前 close、@修改记录 缩进、工作区行尾 CRLF；
+                                       内联参考实现兼容 schema6 五参 _group_passes
 """
 import math
+import re
 import sqlite3
 import sys
 import tempfile
@@ -63,6 +66,7 @@ def ref_search_row_by_row(q: str, k=5, only_file=None, mem_dir=None):
     使用独立连接并在 finally 关闭，避免匿名连接在 Windows 下持有临时目录文件锁。
     @修改记录
       2026-12-31 | qwen4-max | WorkBuddy | 新建：逐词/逐块 fetch 内联参考实现（等价性单测）
+      2026-12-31 | qwen4-max | WorkBuddy | T1 评审 Minor#2：mtime 增量重建分支重连前先 conn.close()，防旧句柄泄漏
     """
     mem_dir = mem_dir or ms.find_mem_dir()
     conn = sqlite3.connect(ms.db_path(mem_dir))
@@ -80,6 +84,11 @@ def ref_search_row_by_row(q: str, k=5, only_file=None, mem_dir=None):
                 continue
         seen = {r[0]: r[1] for r in conn.execute("SELECT file, mtime FROM manifest")}
         if set(disk) != set(seen) or any(abs(disk[f] - seen[f]) >= 1 for f in disk):
+            # 重连前先关旧句柄，防旧连接引用被覆盖后未关闭（Windows 下持临时目录文件锁）
+            try:
+                conn.close()
+            except Exception:
+                pass
             ms.build(mem_dir, rebuild=False)
             conn = sqlite3.connect(ms.db_path(mem_dir))
             if hasattr(ms, "init_schema"):
@@ -96,6 +105,7 @@ def _ref_search_body(conn, q: str, k, only_file, mem_dir):
     """逐词/逐块打分与合并主体（由 ref_search_row_by_row 调用）。
     @修改记录
       2026-12-31 | qwen4-max | WorkBuddy | 新建：内联参考实现主体
+      2026-12-31 | qwen4-max | WorkBuddy | 父组过滤兼容 schema6 五参 _group_passes（三域按旧整段 lower→sub 顺序构造）
     """
     groups = ms.parse_query(q)
     if not groups:
@@ -171,7 +181,12 @@ def _ref_search_body(conn, q: str, k, only_file, mem_dir):
             factor = max(ms.MERGE_MIN_FACTOR, 1.0 / (1.0 + ms.MERGE_DECAY_K * gg["merged"]))
             gg["score"] = round(gg["score"] * factor, 4)
             agg = gg["heading"] + "\n" + "\n".join(doc_bodies)
-            if not ms._group_passes(agg, g["phrases"], g["excludes"]):
+            # schema6：_group_passes 为五参（小写域聚合）。内联参考实现保持「旧整段 lower → sub」顺序
+            # 构造三域，既兼容新签名，又作为「小写域拼接 ≡ 旧整段归一化」的独立差分参照
+            low = agg.lower()
+            agg_ns = re.sub(r"\s+", "", low)
+            agg_fl = re.sub(r"\s+", " ", low).strip()
+            if not ms._group_passes(agg_ns, agg_fl, low, g["phrases"], g["excludes"]):
                 continue
             if key not in cross or gg["score"] > cross[key]["score"]:
                 cross[key] = gg

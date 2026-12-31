@@ -7,9 +7,10 @@ avgdl 仅统计 doclen>0 的块（保旧「有倒排的块」统计域，零词�
 退出码：0 全过 / 1 有失败 / 2 参数问题。
 基线 schema4 的 chunk 表无 doclen 列 → 本测试必失败（红测）。
 @修改记录
-      2026-12-31 | qwen4-max | WorkBuddy | 新建：doclen 落表红测（逐 cid 全等 + 零词块 avgdl 新旧口径全等）
-      2026-12-31 | qwen4-max | WorkBuddy | 两处 DB_OVERRIDE 的 finally 均先调 ms.close_connections() 释放文件锁
-    """
+  2026-12-31 | qwen4-max | WorkBuddy | 新建：doclen 落表红测（逐 cid 全等 + 零词块 avgdl 新旧口径全等）
+  2026-12-31 | qwen4-max | WorkBuddy | 两处 DB_OVERRIDE 的 finally 均先调 ms.close_connections() 释放文件锁
+  2026-12-31 | qwen4-max | WorkBuddy | T1 评审 Minor#3：模块级 @修改记录 各行缩进统一为 2 空格（仅排版，零行为变化）
+"""
 import sys
 import sqlite3
 import tempfile
