@@ -489,6 +489,7 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
                                        删除降权重排后只写不读的 order 死代码
       2026-12-31 | qwen4-max | DSH | 多组算子检索（每组 qraw 多重集 + 父组聚合短语/排除过滤 + 组内 decay 后跨组 max）；
                                        mtime glob→stat 间文件被删 FileNotFoundError 硬化（视为已删除）
+      2026-12-31 | qwen4-max | DSH | fix-round1：snippet 恢复分数降序 bodies 序（纯查询结果逐字节不变），l0 行序仅作短语/排除匹配聚合副本
     """
     mem_dir = mem_dir or find_mem_dir()
     conn = connect(mem_dir)
@@ -589,11 +590,13 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
         # 组内降权（1/(1+k*续块数)、下限 MERGE_MIN_FACTOR）后，在父组聚合文本上做短语/排除过滤，
         # 存活组跨组按父组 key 取 max（不能沿用合并前未降权的 max 分顺序直接截断）
         for key, gg in ggroups.items():
-            # 聚合按文档行序（l0）排列：跨续块短语须按行序连续才命中，分数序会颠倒父/续块前后
-            gg["bodies"] = [b for _, b in sorted(gg["parts"], key=lambda x: x[0])]
+            # snippet 保留分数降序收集序（与项目参照逐字节一致，头号反目标「纯查询结果逐位不变」）；
+            # 短语/排除匹配另用文档行序 l0 副本（跨续块短语须按行序连续才命中，分数序会颠倒父/续块前后）
+            gg["bodies"] = [b for _, b in gg["parts"]]
+            doc_bodies = [b for _, b in sorted(gg["parts"], key=lambda x: x[0])]
             factor = max(MERGE_MIN_FACTOR, 1.0 / (1.0 + MERGE_DECAY_K * gg["merged"]))
             gg["score"] = round(gg["score"] * factor, 4)
-            agg = gg["heading"] + "\n" + "\n".join(gg["bodies"])
+            agg = gg["heading"] + "\n" + "\n".join(doc_bodies)
             if not _group_passes(agg, g["phrases"], g["excludes"]):
                 continue
             if key not in cross or gg["score"] > cross[key]["score"]:

@@ -10,8 +10,11 @@
   短语跨换行（双通道归一）、短语跨续块（父组聚合）、排除清空、排除非存在词不影响、
   词中连字符非排除、容错（空引号/孤立 -/首尾连续 OR）、引号内 OR 字面量（结构）、
   无算子恒等透传、OR 活分支 top1∈相关集、CLI parse_known_args 不 exit 2。
+  另含 snippet 分数序锚定续块（fix-round1 反目标判别：合并组 snippet 须分数降序，非文档行序）。
 @修改记录
   2026-12-31 | qwen4-max | DSH | 新建：算子红测（合成语料覆盖全部边界性质 + CLI 回收）
+  2026-12-31 | qwen4-max | DSH | fix-round1：连字符串改纯合成 alpha-beta-gamma、恒等串改 盘点 add（零专名）；
+                                    补 snippet 分数序锚定续块判别断言
 """
 import subprocess
 import sys
@@ -32,7 +35,7 @@ def make_corpus(d: Path):
     """合成语料（零项目专名）：
     boundary-notes —— 节内「边界短语\\n命中测试」跨换行；
     judge-notes    —— 仅含「判定」相关块（排除清空/非存在词对照）；
-    hyphen-notes   —— 含连字符串 qa-domain-pitfalls（词中连字符非排除）；
+    hyphen-notes   —— 含连字符串 alpha-beta-gamma（词中连字符非排除）；
     or-alpha/or-beta —— 各含唯一 ASCII 词（OR 活分支相关集）。
     long-section 由 make_cross_chunk_corpus 单独构造（跨续块短语）。
     @修改记录
@@ -46,7 +49,7 @@ def make_corpus(d: Path):
         "## 判定复核\n判定异议走复核通道，判定口径保持一致。\n",
         encoding="utf-8")
     (d / "hyphen-notes.md").write_text(
-        "# 连字符笔记\n\n## 连字符样例\n参考 qa-domain-pitfalls 这个标识串。\n",
+        "# 连字符笔记\n\n## 连字符样例\n参考 alpha-beta-gamma 这个标识串。\n",
         encoding="utf-8")
     (d / "or-alpha.md").write_text(
         "# 甲专题\n\n## oralpha 专题\noralpha 唯一标识内容。\n", encoding="utf-8")
@@ -120,8 +123,8 @@ def main():
             results.append(check("引号内OR字面量", t_quote_or))
 
             def t_identity():
-                g = ms.parse_query('综判 add')
-                return len(g) == 1 and g[0]["text"] == '综判 add' \
+                g = ms.parse_query('盘点 add')
+                return len(g) == 1 and g[0]["text"] == '盘点 add' \
                     and g[0]["phrases"] == [] and g[0]["excludes"] == []
             results.append(check("无算子恒等透传", t_identity))
 
@@ -160,7 +163,7 @@ def main():
             results.append(check("排除非存在词不影响", t_exclude_absent))
 
             def t_hyphen():
-                return bool(ms.search('qa-domain-pitfalls', 5, None, corpus))
+                return bool(ms.search('alpha-beta-gamma', 5, None, corpus))
             results.append(check("词中连字符", t_hyphen))
 
             def t_search_toleration():
@@ -175,6 +178,16 @@ def main():
                 return (bool(res) and res[0]["file"] in ("or-alpha.md", "or-beta.md")
                         and {"or-alpha.md", "or-beta.md"} <= files)
             results.append(check("OR活分支top1∈相关集", t_or_live))
+
+            def t_snippet_score_order():
+                # 纯关键词「跨块短语」合并组：续块（小块高密度）分数高于父块，
+                # snippet 须按分数降序 bodies 锚定续块内容「后半段跨块短语」开头；
+                # 若 snippet 误用文档行序则会以父块标题「## 长节跨块」开头 → 判别 fix-round1 反目标回归。
+                res = ms.search('跨块短语', 5, None, corpus)
+                g = next((r for r in res if r["file"] == "long-section.md"
+                          and "续块" in r["heading"]), None)
+                return g is not None and g["snippet"].startswith("后半段跨块短语")
+            results.append(check("snippet分数序锚定续块", t_snippet_score_order))
         finally:
             ms.DB_OVERRIDE = None
 
