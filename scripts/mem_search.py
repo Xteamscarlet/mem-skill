@@ -18,6 +18,8 @@
 
 续块：超长块二次切出的「（续N）」命中时，父块与全部续块按同标题合并为一个结果，
      不再出现「单命中续块、上下文残缺」的孤儿命中。
+超长合并块降权：合并的续块越多，组分数按 1/(1+MERGE_DECAY_K*续块数) 乘性降权（下限 MERGE_MIN_FACTOR），
+     防止大段标题泛匹配、多块堆 tf 把精准短块挤出 top；降权后按组重排再取 top-k。
 
 jieba：可选依赖。装了用真分词（长中文串切词补 w: 项），没装回退 bigram 伪分词，
      零依赖可移植性不变。
@@ -30,6 +32,8 @@ jieba：可选依赖。装了用真分词（长中文串切词补 w: 项），�
   2026-12-24 | Xing4.1-Preview | DSH | BM25 打分替换非标准余弦；schema/tags 指纹自动重建；
                                        续块按父标题合并；--file 打分前预过滤；多命中 snippet；
                                        jieba 可选分词；多关键词邻近加成
+  2026-12-31 | qwen4-max | DSH | 对齐超长合并块降权（1/(1+0.12*n)、下限 0.5、降权后按组重排）；
+                                       内置标签/别名外置 mem_tags.json/mem_alias.json（脚本零项目专名）；SCHEMA_VERSION 升 4
 """
 
 import argparse
@@ -59,15 +63,10 @@ HERE = Path(__file__).resolve().parent
 LOG_RE = re.compile(r"^\d{4}-\d{2}-\d{2}\.md$")
 MAX_CHUNK = 1800  # 单块字符上限，超长按行二次切分（行号仍准确）
 DB_OVERRIDE = None  # 由 --db 设置；非空时索引写到该路径
-SCHEMA_VERSION = "3"  # 打分/分词/指纹逻辑变更时 +1；旧库检索时自动重建
+SCHEMA_VERSION = "4"  # 打分/分词/指纹逻辑变更时 +1；旧库检索时自动重建
 K1, B = 1.5, 0.75  # BM25 参数（tf 饱和 + 长度归一化）
 PROX_SPAN, PROX_BONUS = 300, 1.12  # 多关键词首现跨度 ≤300 字 → 乘性加成
-
-# ---------- 内置标签模板（换成你自己项目的文件→标签映射；也可用 mem_tags.json 覆盖） ----------
-BUILTIN_TAGS = {}
-
-# 内置别名模板（口语 → 记忆里的真实用词/专名；也可用 mem_alias.json 覆盖）
-BUILTIN_ALIAS = {}
+MERGE_DECAY_K, MERGE_MIN_FACTOR = 0.12, 0.5  # 超长合并块降权：每多 1 个续块按 1/(1+k*n) 降权，下限 0.5
 
 RE_SPLIT = re.compile(r"(?m)^(##\s.*)$")
 RE_ASCII = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
@@ -98,8 +97,11 @@ def find_mem_dir(explicit=None) -> Path:
 
 
 def load_tags(mem_dir: Path) -> dict:
-    """标签：内置表 + 同目录 mem_tags.json 覆盖；无标签的文件用文件名+首个标题兜底。"""
-    tags = dict(BUILTIN_TAGS)
+    """标签：读同目录 mem_tags.json（str 值）；无标签的文件用文件名+首个标题兜底。
+    @修改记录
+      2026-12-31 | qwen4-max | DSH | 删内置表，改为空字典起步、只读外挂 mem_tags.json（脚本零项目专名）
+    """
+    tags = {}
     f = HERE / "mem_tags.json"
     if f.exists():
         try:
@@ -124,8 +126,11 @@ def load_tags(mem_dir: Path) -> dict:
 
 
 def load_alias() -> dict:
-    """别名：内置表 + 同目录 mem_alias.json 覆盖。"""
-    alias = dict(BUILTIN_ALIAS)
+    """别名：读同目录 mem_alias.json（list 值）。
+    @修改记录
+      2026-12-31 | qwen4-max | DSH | 删内置表，改为空字典起步、只读外挂 mem_alias.json（脚本零项目专名）
+    """
+    alias = {}
     f = HERE / "mem_alias.json"
     if f.exists():
         try:
@@ -241,14 +246,13 @@ def init_schema(conn):
 
 
 def source_fingerprint() -> str:
-    """指纹：schema 版本 + 内置标签/别名 + 外挂 mem_tags.json / mem_alias.json 内容。
+    """指纹：schema 版本 + 外挂 mem_tags.json / mem_alias.json 内容。
     @修改记录
       2026-12-24 | Xing4.1-Preview | DSH | 新建：tags/别名/schema 变更自动重建的依据
+      2026-12-31 | qwen4-max | DSH | 删内置表 repr 两行，指纹只含 schema 与两个外挂 json 字节
     """
     h = hashlib.sha256()
     h.update(SCHEMA_VERSION.encode("utf-8"))
-    h.update(repr(sorted(BUILTIN_TAGS.items())).encode("utf-8"))
-    h.update(repr(sorted(BUILTIN_ALIAS.items())).encode("utf-8"))
     for name in ("mem_tags.json", "mem_alias.json"):
         f = HERE / name
         if f.exists():
@@ -346,6 +350,8 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
     @修改记录
       2026-12-24 | Xing4.1-Preview | DSH | 打分换 BM25（k1=1.5,b=0.75）；--file 打分前预过滤；
                                        多关键词首现跨度≤300 字 ×1.12；续块按父标题合并去重
+      2026-12-31 | qwen4-max | DSH | 新增超长合并块降权（按续块数 1/(1+0.12*n)、下限 0.5），
+                                       降权后按组分数重排再取 top-k
     """
     mem_dir = mem_dir or find_mem_dir()
     conn = connect(mem_dir)
@@ -417,13 +423,18 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
             g["l1"] = max(g["l1"], l1)
             g["bodies"].append(body)
             g["score"] = max(g["score"], sc)
+    # 超长合并块降权：续块越多说明块越散，按 1/(1+k*续块数) 乘性降权并保底 MERGE_MIN_FACTOR，
+    # 降权后必须按组分数重排再取 top-k（不能沿用合并前未降权的 max 分顺序直接截断）
+    penalized = []
+    for g in groups.values():
+        factor = max(MERGE_MIN_FACTOR, 1.0 / (1.0 + MERGE_DECAY_K * g["merged"]))
+        g["score"] = round(g["score"] * factor, 4)
+        penalized.append(g)
+    penalized.sort(key=lambda g: g["score"], reverse=True)
     out = []
-    for key in order:
-        if len(out) >= k:
-            break
-        g = groups[key]
+    for g in penalized[:k]:
         note = f"（含 {g['merged']} 个续块）" if g["merged"] else ""
-        out.append({"score": round(g["score"], 4), "file": g["file"],
+        out.append({"score": g["score"], "file": g["file"],
                     "heading": g["heading"] + note, "l0": g["l0"], "l1": g["l1"],
                     "snippet": snippet("\n".join(g["bodies"]), qraw)})
     return out
