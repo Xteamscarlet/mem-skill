@@ -14,6 +14,7 @@
 @修改记录
   2026-11-16 | DeepSeek-V4.1-Flash | WorkBuddy | 新建：用例驱动回归，支持 known_fail 与多项目套件
   2026-11-16 | DeepSeek-V4.1-Flash | WorkBuddy | 去掉 --include-logs 透传（开关已砍）
+  2026-12-31 | qwen4-max | DSH | 兼容 files/head_not 用例（pick_suite/need/hit/打印 .get 兜底）；--testcases 贯穿
 """
 
 import argparse
@@ -32,9 +33,14 @@ except Exception:
 import mem_search as ms  # noqa: E402
 
 
-def pick_suite(mem_dir: Path, want=None):
-    """按 marker 文件命中数选套件；同分优先 want。"""
-    cfg = json.loads((HERE / "mem_testcases.json").read_text(encoding="utf-8"))["suites"]
+def pick_suite(mem_dir: Path, want=None, testcases=None):
+    """按 marker 文件命中数选套件；同分优先 want。testcases 指定用例文件路径（默认同目录）。
+    文件集合取 c.get("file")+c.get("files",[]) 并集滤 None（兼容 files-only 用例）。
+    @修改记录
+      2026-12-31 | qwen4-max | DSH | 文件集合改 file/files 并集滤 None；--testcases 路径贯穿
+    """
+    tc_path = Path(testcases) if testcases else HERE / "mem_testcases.json"
+    cfg = json.loads(tc_path.read_text(encoding="utf-8"))["suites"]
     if want and want != "auto":
         if want not in cfg:
             sys.exit(f"套件不存在：{want}，可选 {list(cfg)}")
@@ -42,8 +48,9 @@ def pick_suite(mem_dir: Path, want=None):
     scored = []
     for name, s in cfg.items():
         if (mem_dir / s["marker"]).exists():
-            scored.append((sum(1 for p in mem_dir.glob("*.md") if p.name in
-                               {c["file"] for c in s["cases"]}), name))
+            files = {f for c in s["cases"]
+                     for f in ([c.get("file")] + c.get("files", [])) if f}
+            scored.append((sum(1 for p in mem_dir.glob("*.md") if p.name in files), name))
     if not scored:
         sys.exit("无法识别项目：marker 文件都不存在，请用 --suite 显式指定")
     scored.sort(reverse=True)
@@ -51,32 +58,51 @@ def pick_suite(mem_dir: Path, want=None):
 
 
 def hit(res, case):
-    """top-n 里是否存在 file 精确等 & heading 含 head 的条目。"""
-    for r in res[: case.get("n", 1)]:
-        if r["file"] != case["file"]:
-            continue
+    """top-n 命中判定：file 精确等或 files 命中其一；head 为标题须含子串；
+    head_not 全称——所有 top-n 标题都不含该子串才成立。
+    @修改记录
+      2026-12-31 | qwen4-max | DSH | 支持 files（命中其一）与 head_not（全称：所有 top-n 都不含）
+    """
+    top = res[: case.get("n", 1)]
+    hn = case.get("head_not")
+    if hn and any(hn.lower() in r["heading"].lower() for r in top):
+        return None
+    files = case.get("files")
+    f = case.get("file")
+    for r in top:
+        if files is not None:
+            if r["file"] not in files:
+                continue
+        elif f is not None:
+            if r["file"] != f:
+                continue
         if not case.get("head") or case["head"].lower() in r["heading"].lower():
             return r
     return None
 
 
 def main():
+    """跑用例回归：--testcases 指定用例文件，兼容 file/files/head/head_not。
+    @修改记录
+      2026-12-31 | qwen4-max | DSH | need 改 file/files 并集；打印 .get 兜底；--testcases 贯穿 pick_suite
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument("--mem", default=None)
     ap.add_argument("--suite", default="auto")
     ap.add_argument("--rebuild", action="store_true")
     ap.add_argument("--db", default=None, help="索引库路径（试跑他项目时用临时库，zero-pollution）")
     ap.add_argument("--show-all", action="store_true")
+    ap.add_argument("--testcases", default=None, help="用例文件路径，默认同目录 mem_testcases.json")
     a = ap.parse_args()
 
     ms.DB_OVERRIDE = a.db
     mem_dir = ms.find_mem_dir(a.mem)
-    suite, cfg = pick_suite(mem_dir, a.suite)
+    suite, cfg = pick_suite(mem_dir, a.suite, a.testcases)
     if a.rebuild:
         ms.build(mem_dir, rebuild=True)
 
     cases = cfg["cases"]
-    need = {c["file"] for c in cases}
+    need = {f for c in cases for f in ([c.get("file")] + c.get("files", [])) if f}
     missing = sorted(f for f in need if not (mem_dir / f).exists())
     if missing:
         print(f"⚠️ 套件 {suite} 引用的文件不存在：{missing}（相关用例会失败）")
@@ -86,6 +112,8 @@ def main():
     ok = fail = known = 0
     fails = []
     for c in cases:
+        exp_file = c.get("file") or "/".join(c.get("files", []))
+        exp_head = c.get("head") or (f"不含{c['head_not']}" if c.get("head_not") else "")
         res = ms.search(c["q"], c.get("n", 1), c.get("file") if c.get("strict_file") else None, mem_dir)
         got = hit(res, c)
         top = res[0] if res else None
@@ -101,11 +129,11 @@ def main():
         else:
             if c.get("known_fail"):
                 known += 1
-                print(f"[已知失败] {c['q']:<28} -> 期望 {c['file']}/{c['head']}，实际 {brief}")
+                print(f"[已知失败] {c['q']:<28} -> 期望 {exp_file}/{exp_head}，实际 {brief}")
             else:
                 fail += 1
                 fails.append((c, top))
-                print(f"[FAIL] {c['q']:<28} -> 期望 {c['file']}/{c['head']}，实际 {brief}")
+                print(f"[FAIL] {c['q']:<28} -> 期望 {exp_file}/{exp_head}，实际 {brief}")
         if a.show_all and got:
             print(f"        片段：{got['snippet'][:150]}")
 
@@ -116,7 +144,9 @@ def main():
     if fails:
         print("\n失败明细（含实际 top 返回，便于调权重或补记忆）：")
         for c, top in fails:
-            print(f"  · 「{c['q']}」期望 {c['file']} / 标题含「{c['head']}」")
+            exp_file = c.get("file") or "/".join(c.get("files", []))
+            exp_head = c.get("head") or (f"不含{c['head_not']}" if c.get("head_not") else "")
+            print(f"  · 「{c['q']}」期望 {exp_file} / 标题含「{exp_head}」")
             print(f"    实际 top1：{top['file'] if top else '无'} / {top['heading'] if top else ''}")
     return 1 if fail else 0
 

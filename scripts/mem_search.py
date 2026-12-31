@@ -37,6 +37,9 @@ jieba：可选依赖。装了用真分词（长中文串切词补 w: 项），�
                                        内置标签/别名外置 mem_tags.json/mem_alias.json（脚本零项目专名）；SCHEMA_VERSION 升 4
   2026-12-31 | qwen4-max | DSH | doclen 落 chunk 表（schema5）消掉每查询全倒排聚合，avgdl 仅统计 doclen>0 保旧域；
                                        修复 mtime 增量自愈死代码（search 比对 manifest 与磁盘 md，变化即增量更新）
+  2026-12-31 | qwen4-max | DSH | 新增查询算子 parse_query（短语 "..." / 排除 -词 / OR，引号感知切组）；
+                                        search 多组打分（每组 qraw 多重集）+ 父组聚合短语/排除过滤 + 组内 decay 后跨组 max；
+                                        CLI parse_known_args 回收裸 -词；mtime glob→stat 间文件被删 FileNotFoundError 硬化
 """
 
 import argparse
@@ -365,8 +368,117 @@ def query_terms(q: str, alias: dict) -> dict:
     return w
 
 
+def _tokenize(q: str):
+    """引号感知分词：闭合 "..." 整体作 phrase 原子，其余按空白切 word；
+    未闭合引号并入 word（仍参与后续 OR 切组）。返回 [(kind, value)]，kind∈{phrase,word}。
+    @修改记录
+      2026-12-31 | qwen4-max | DSH | 新建：算子引号感知分词器
+    """
+    tokens = []
+    i, n = 0, len(q)
+    while i < n:
+        c = q[i]
+        if c.isspace():
+            i += 1
+            continue
+        if c == '"':
+            j = q.find('"', i + 1)
+            if j != -1:
+                tokens.append(("phrase", q[i + 1:j]))
+                i = j + 1
+                continue
+            # 未闭合引号：引号及其后非空白字符并入一个 word，仍参与切组
+            j = i + 1
+            while j < n and not q[j].isspace():
+                j += 1
+            tokens.append(("word", q[i:j]))
+            i = j
+            continue
+        j = i
+        while j < n and not q[j].isspace() and q[j] != '"':
+            j += 1
+        tokens.append(("word", q[i:j]))
+        i = j
+    return tokens
+
+
+def parse_query(q: str):
+    """解析查询算子 → 组列表 [{"text","phrases","excludes"}]。
+    顺序：引号感知按独立 OR 切组（引号内 OR 字面量）→ 组内提取闭合短语/排除/普通词。
+    无算子输入原样透传（单组 text==q，不规范化空白）；空组/纯排除组丢弃；
+    空短语/孤立 -/首尾连续 OR 忽略；小写 or 走 plain。
+    @修改记录
+      2026-12-31 | qwen4-max | DSH | 新建：短语/排除/OR 算子解析（引号感知切组）
+    """
+    tokens = _tokenize(q)
+    has_op = ('"' in q
+              or any(k == "word" and v == "OR" for k, v in tokens)
+              or any(k == "word" and v.startswith("-") and len(v) > 1 for k, v in tokens))
+    if not has_op:
+        return [{"text": q, "phrases": [], "excludes": []}]
+    # 按独立 OR word 切组（phrase 内的 OR 是字面量，不参与切组）；首尾/连续 OR 产生空组随后丢弃
+    raw_groups, cur = [], []
+    for kind, val in tokens:
+        if kind == "word" and val == "OR":
+            raw_groups.append(cur)
+            cur = []
+        else:
+            cur.append((kind, val))
+    raw_groups.append(cur)
+    groups = []
+    for g in raw_groups:
+        phrases, plain, excludes = [], [], []
+        for kind, val in g:
+            if kind == "phrase":
+                if val.strip():
+                    phrases.append(val)
+            elif val == "-":
+                continue
+            elif val.startswith("-") and len(val) > 1:
+                excludes.append(val[1:])
+            else:
+                plain.append(val)
+        text = " ".join(plain)
+        if not text and not phrases:
+            continue  # 空组/纯排除组丢弃
+        groups.append({"text": text, "phrases": phrases, "excludes": excludes})
+    return groups
+
+
+def _group_passes(agg: str, phrases, excludes) -> bool:
+    """父组聚合文本上的短语/排除过滤（均不做别名展开，别名只作用打分文本）。
+    短语双通道：去空白子串 OR 单空格扁平子串（大小写不敏感），全部短语须命中；
+    排除：含任一 CJK 走子串、纯 ASCII 走 \\b 词边界，命中任一即剔除。
+    @修改记录
+      2026-12-31 | qwen4-max | DSH | 新建：父组粒度短语双通道/排除过滤
+    """
+    low = agg.lower()
+    nospace = re.sub(r"\s+", "", low)
+    flat = re.sub(r"\s+", " ", low)
+    for ph in phrases:
+        pl = ph.lower()
+        ph_ns = re.sub(r"\s+", "", pl)
+        ph_fl = re.sub(r"\s+", " ", pl).strip()
+        if not ph_ns:
+            continue
+        if ph_ns in nospace or (ph_fl and ph_fl in flat):
+            continue
+        return False
+    for ex in excludes:
+        el = ex.lower()
+        if re.search(r"[\u4e00-\u9fa5]", ex):
+            if el in low:
+                return False
+        elif re.search(r"\b" + re.escape(el) + r"\b", low):
+            return False
+    return True
+
+
 def search(q: str, k=5, only_file=None, mem_dir=None):
-    """BM25 检索 + 结构加成 + 邻近加成 + 续块合并；返回 [{score,file,heading,l0,l1,snippet}]。
+    """BM25 检索 + 结构/邻近加成 + 续块合并 + 算子过滤；返回 [{score,file,heading,l0,l1,snippet}]。
+    多组（OR）：每组用自己的 qraw（多重集）打分与结构/邻近加成；先按 (file,父标题) 聚合续块，
+    在聚合 flatten(heading+所有 body) 上做短语/排除过滤；组内 merge+decay 后跨组按父组 key 取 max，
+    再全局 top-k；snippet 用跨组 qraw 拼接（多重集）。无算子单组路径与旧行为逐位一致。
     @修改记录
       2026-12-24 | Xing4.1-Preview | DSH | 打分换 BM25（k1=1.5,b=0.75）；--file 打分前预过滤；
                                        多关键词首现跨度≤300 字 ×1.12；续块按父标题合并去重
@@ -375,6 +487,8 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
       2026-12-31 | qwen4-max | DSH | doclen 改读 chunk 表（免每查询全倒排聚合），avgdl 仅统计 doclen>0 保旧域；
                                        maybe_rebuild 后比对 manifest 与磁盘 md（修改/新增/删除），变化即 build(rebuild=False) 再重读连接；
                                        删除降权重排后只写不读的 order 死代码
+      2026-12-31 | qwen4-max | DSH | 多组算子检索（每组 qraw 多重集 + 父组聚合短语/排除过滤 + 组内 decay 后跨组 max）；
+                                       mtime glob→stat 间文件被删 FileNotFoundError 硬化（视为已删除）
     """
     mem_dir = mem_dir or find_mem_dir()
     conn = connect(mem_dir)
@@ -386,19 +500,28 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
         init_schema(conn)
     conn = maybe_rebuild(conn, mem_dir)
     # mtime 增量自愈：manifest 与磁盘 md 比对（修改/新增/删除），有变化增量更新后重读连接；
-    # 容差与 build 的跳过判据一致（<1s 视为未变）；schema/指纹仍由 maybe_rebuild 管
-    disk = {p.name: p.stat().st_mtime for p in mem_dir.glob("*.md") if not LOG_RE.match(p.name)}
+    # 容差与 build 的跳过判据一致（<1s 视为未变）；schema/指纹仍由 maybe_rebuild 管。
+    # glob→stat 间文件可能被删，stat 抛 FileNotFoundError 时视为已删除（跳过该文件）。
+    disk = {}
+    for p in mem_dir.glob("*.md"):
+        if LOG_RE.match(p.name):
+            continue
+        try:
+            disk[p.name] = p.stat().st_mtime
+        except FileNotFoundError:
+            continue
     seen = {r[0]: r[1] for r in conn.execute("SELECT file, mtime FROM manifest")}
     if set(disk) != set(seen) or any(abs(disk[f] - seen[f]) >= 1 for f in disk):
         conn.close()
         build(mem_dir, rebuild=False)
         conn = connect(mem_dir)
         init_schema(conn)
-    n_docs = conn.execute("SELECT COUNT(*) FROM chunk").fetchone()[0] or 1
-    qt = query_terms(q, load_alias())
-    if not qt:
+    groups = parse_query(q)
+    if not groups:
         conn.close()
         return []
+    n_docs = conn.execute("SELECT COUNT(*) FROM chunk").fetchone()[0] or 1
+    alias = load_alias()
     doclen = {cid: dl for cid, dl in conn.execute("SELECT id, doclen FROM chunk")}
     # avgdl 仅统计 doclen>0 的块：保旧「有倒排的块」统计域（零词块旧口径不进 GROUP BY），分数逐位不变
     pos = [dl for dl in doclen.values() if dl > 0]
@@ -407,69 +530,84 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
     if only_file:  # --file 打分前预过滤：只给目标文件的块打分，top-k 不再被其他文件挤占
         cand = {r[0] for r in conn.execute(
             "SELECT id FROM chunk WHERE file LIKE ?", (f"%{only_file}%",))}
-    scores = {}
-    for t, qw in qt.items():
-        rows = conn.execute("SELECT cid, tf FROM posting WHERE term=?", (t,)).fetchall()
-        if not rows:
+    cross = {}      # 父组 key -> 组记录（跨组取 max）
+    all_qraw = []   # 跨组 qraw 拼接（多重集），供 snippet
+    for g in groups:
+        # 打分文本＝普通词 + 短语（短语只进打分，别名展开只作用于此文本）；无短语时即原 text，保逐位不变
+        score_text = g["text"] + (" " + " ".join(g["phrases"]) if g["phrases"] else "")
+        qt = query_terms(score_text, alias)
+        if not qt:
             continue
-        idf = math.log(1.0 + (n_docs - len(rows) + 0.5) / (len(rows) + 0.5))
-        for cid, tf in rows:
-            if cand is not None and cid not in cand:
+        qraw = [t[2:] for t in qt if t[:2] in ("w:", "a:", "b:")]  # 每组自己的多重集，不去重
+        all_qraw.extend(qraw)
+        scores = {}
+        for t, qw in qt.items():
+            rows = conn.execute("SELECT cid, tf FROM posting WHERE term=?", (t,)).fetchall()
+            if not rows:
                 continue
-            norm = tf + K1 * (1.0 - B + B * doclen.get(cid, avgdl) / avgdl)
-            scores[cid] = scores.get(cid, 0.0) + qw * idf * tf * (K1 + 1) / norm
-    if not scores:
-        conn.close()
-        return []
-    qraw = [t[2:] for t in qt if t[:2] in ("w:", "a:", "b:")]
-    scored = []
-    for cid, d in scores.items():
-        row = conn.execute("SELECT file, heading, l0, l1, body, tags FROM chunk WHERE id=?", (cid,)).fetchone()
-        if not row:
+            idf = math.log(1.0 + (n_docs - len(rows) + 0.5) / (len(rows) + 0.5))
+            for cid, tf in rows:
+                if cand is not None and cid not in cand:
+                    continue
+                norm = tf + K1 * (1.0 - B + B * doclen.get(cid, avgdl) / avgdl)
+                scores[cid] = scores.get(cid, 0.0) + qw * idf * tf * (K1 + 1) / norm
+        if not scores:
             continue
-        f, head, l0, l1, body, tags = row
-        mult = 1.0
-        if any(x and x in head.lower() for x in qraw):
-            mult *= 1.6
-        if tags and any(x and x in tags.lower() for x in qraw):
-            mult *= 1.25
-        if any(x and x in f.lower() for x in qraw):
-            mult *= 1.15
-        if len(qraw) >= 2:  # 多关键词邻近加成：各词首现跨度小 → 更可能是同一处事实
-            low = body.lower()
-            pos = [low.find(x.lower()) for x in qraw if x]
-            if all(p >= 0 for p in pos) and max(pos) - min(pos) <= PROX_SPAN:
-                mult *= PROX_BONUS
-        scored.append((d * mult, f, head, l0, l1, body))
+        scored = []
+        for cid, d in scores.items():
+            row = conn.execute("SELECT file, heading, l0, l1, body, tags FROM chunk WHERE id=?", (cid,)).fetchone()
+            if not row:
+                continue
+            f, head, l0, l1, body, tags = row
+            mult = 1.0
+            if any(x and x in head.lower() for x in qraw):
+                mult *= 1.6
+            if tags and any(x and x in tags.lower() for x in qraw):
+                mult *= 1.25
+            if any(x and x in f.lower() for x in qraw):
+                mult *= 1.15
+            if len(qraw) >= 2:  # 多关键词邻近加成：各词首现跨度小 → 更可能是同一处事实
+                low = body.lower()
+                ps = [low.find(x.lower()) for x in qraw if x]
+                if all(p >= 0 for p in ps) and max(ps) - min(ps) <= PROX_SPAN:
+                    mult *= PROX_BONUS
+            scored.append((d * mult, f, head, l0, l1, body))
+        scored.sort(reverse=True, key=lambda x: x[0])
+        # 续块合并：同 file + 同父标题（去掉「（续N）」后缀）的块合成一条，取组内最高分
+        ggroups = {}
+        for sc, f, head, l0, l1, body in scored:
+            key = (f, RE_CONT.sub("", head))
+            if key not in ggroups:
+                ggroups[key] = {"score": sc, "file": f, "heading": RE_CONT.sub("", head),
+                                "l0": l0, "l1": l1, "parts": [(l0, body)], "merged": 0}
+            else:
+                gg = ggroups[key]
+                gg["merged"] += 1
+                gg["l1"] = max(gg["l1"], l1)
+                gg["parts"].append((l0, body))
+                gg["score"] = max(gg["score"], sc)
+        # 组内降权（1/(1+k*续块数)、下限 MERGE_MIN_FACTOR）后，在父组聚合文本上做短语/排除过滤，
+        # 存活组跨组按父组 key 取 max（不能沿用合并前未降权的 max 分顺序直接截断）
+        for key, gg in ggroups.items():
+            # 聚合按文档行序（l0）排列：跨续块短语须按行序连续才命中，分数序会颠倒父/续块前后
+            gg["bodies"] = [b for _, b in sorted(gg["parts"], key=lambda x: x[0])]
+            factor = max(MERGE_MIN_FACTOR, 1.0 / (1.0 + MERGE_DECAY_K * gg["merged"]))
+            gg["score"] = round(gg["score"] * factor, 4)
+            agg = gg["heading"] + "\n" + "\n".join(gg["bodies"])
+            if not _group_passes(agg, g["phrases"], g["excludes"]):
+                continue
+            if key not in cross or gg["score"] > cross[key]["score"]:
+                cross[key] = gg
     conn.close()
-    scored.sort(reverse=True, key=lambda x: x[0])
-    # 续块合并：同 file + 同父标题（去掉「（续N）」后缀）的块合成一条，取组内最高分
-    groups = {}
-    for sc, f, head, l0, l1, body in scored:
-        key = (f, RE_CONT.sub("", head))
-        if key not in groups:
-            groups[key] = {"score": sc, "file": f, "heading": RE_CONT.sub("", head),
-                           "l0": l0, "l1": l1, "bodies": [body], "merged": 0}
-        else:
-            g = groups[key]
-            g["merged"] += 1
-            g["l1"] = max(g["l1"], l1)
-            g["bodies"].append(body)
-            g["score"] = max(g["score"], sc)
-    # 超长合并块降权：续块越多说明块越散，按 1/(1+k*续块数) 乘性降权并保底 MERGE_MIN_FACTOR，
-    # 降权后必须按组分数重排再取 top-k（不能沿用合并前未降权的 max 分顺序直接截断）
-    penalized = []
-    for g in groups.values():
-        factor = max(MERGE_MIN_FACTOR, 1.0 / (1.0 + MERGE_DECAY_K * g["merged"]))
-        g["score"] = round(g["score"] * factor, 4)
-        penalized.append(g)
-    penalized.sort(key=lambda g: g["score"], reverse=True)
+    if not cross:
+        return []
+    ranked = sorted(cross.values(), key=lambda g: g["score"], reverse=True)
     out = []
-    for g in penalized[:k]:
+    for g in ranked[:k]:
         note = f"（含 {g['merged']} 个续块）" if g["merged"] else ""
         out.append({"score": g["score"], "file": g["file"],
                     "heading": g["heading"] + note, "l0": g["l0"], "l1": g["l1"],
-                    "snippet": snippet("\n".join(g["bodies"]), qraw)})
+                    "snippet": snippet("\n".join(g["bodies"]), all_qraw)})
     return out
 
 
@@ -499,6 +637,10 @@ def snippet(body: str, keys, ctx=70, span=220, cap=440):
 
 
 def main():
+    """CLI 入口：parse_known_args 回收裸 -词（排除算子）进 query，避免 argparse exit 2。
+    @修改记录
+      2026-12-31 | qwen4-max | DSH | parse_args→parse_known_args，未知 -词 回收进 query
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument("query", nargs="*", help="检索关键词")
     ap.add_argument("-k", type=int, default=5)
@@ -508,7 +650,11 @@ def main():
     ap.add_argument("--db", default=None, help="索引库路径，默认 <mem>/.mem_index.sqlite")
     ap.add_argument("--stats", action="store_true")
     ap.add_argument("--json", action="store_true")
-    a = ap.parse_args()
+    a, unknown = ap.parse_known_args()
+    # 回收未知 -词 进 query：裸 -词（如 -CDATA）是排除算子，argparse 会当未知选项 exit 2；
+    # parse_known_args 把它们放进 unknown，这里拼回 query 交给 parse_query 处理。
+    if unknown:
+        a.query = list(a.query) + unknown
 
     global DB_OVERRIDE
     DB_OVERRIDE = a.db

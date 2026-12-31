@@ -25,6 +25,11 @@ import mem_search as ms  # noqa: E402
 
 
 def main():
+    """逐用例断言 top1 分数与基线逐位一致；只对基线内（纯关键词）用例断言，
+    算子等新用例不在分数基线内则跳过（基线只钉既有纯关键词查询的分数不变性）。
+    @修改记录
+      2026-12-31 | qwen4-max | DSH | 跳过不在 baseline_scores 内的用例（兼容新增算子用例）
+    """
     if len(sys.argv) != 3:
         print("用法：python smoke_scores.py <baseline_scores.json> <corpus_dir>")
         return 2
@@ -44,6 +49,8 @@ def main():
             ms.build(corpus, rebuild=True)  # 临时库新鲜建索引
             for c in cases:
                 q = c["q"]
+                if q not in baseline["scores"]:
+                    continue  # 算子等新用例不在纯关键词分数基线内，跳过
                 expect = baseline["scores"][q]
                 res = ms.search(q, c.get("n", 1), None, corpus)
                 got = res[0]["score"] if res else None
