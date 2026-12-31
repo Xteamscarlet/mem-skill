@@ -30,7 +30,7 @@ $H = "$R\.superpowers\sdd\2026-12-31-mem-search-refactor\deploy-test"
 - 权重不变：K1=1.5,B=0.75；标题×1.6/标签×1.25/文件名×1.15/邻近×1.12(PROX_SPAN=300)/续块降权 MERGE_DECAY_K=0.12,MERGE_MIN_FACTOR=0.5。
 - 脚本零 zhxy_mes 专名；仓库 tests/ 冒烟一律合成语料（可移植），zhxy 绑定用例只在项目 testcases 与 $H 夹具（v2/A-I5）。
 - 零硬依赖（jieba 可选）；源文件 UTF-8 无 BOM。**仓库工作区 CRLF 系 core.autocrlf=true，提交侧 LF 即合规，禁手工转换行尾**；项目侧文件保持纯 LF（v2/A-M3,C-M7）。
-- 每个改动函数加中文注释 + 变更三要素 `2026-12-31 | qwen4-max | DSH | <一句话>`（追加不覆盖）。
+- 每个改动函数加中文注释 + 变更三要素 `2026-12-31 | qwen4-max | WorkBuddy | <一句话>`（追加不覆盖）。
 - shell PS 5.1；跑 python 设 `$env:PYTHONIOENCODING="utf-8"`；测试用 `--db`/DB_OVERRIDE 临时库零污染。**T4 Step3 为部署验收，允许触发真实库一次性 schema5 重建**（v2/A-M5,C-M5）。
 - 不引入服务进程/稠密向量/Elasticsearch。
 
