@@ -43,12 +43,12 @@ jieba：可选依赖。装了用真分词（长中文串切词补 w: 项），�
   2026-12-31 | qwen4-max | WorkBuddy | 连接复用缓存（_CONN/close_connections/atexit）+ schema_version 命中跳过 init_schema；
                                        移除重复 conn.close() 与冗余 init_schema；posting/chunk 改 _in_chunks(900) 批量 IN 消 N+1
   2026-12-31 | qwen4-max | WorkBuddy | 归一化预计算（schema6）：chunk 落三小写域列 body_ns/body_fl/body_low
-                                   （先 lower 再归一化），父组聚合改小写域拼接、_group_passes 改五参、邻近加成用存储 body_low
+                                       （先 lower 再归一化），父组聚合改小写域拼接、_group_passes 改五参、邻近加成用存储 body_low
   2026-12-31 | qwen4-max | WorkBuddy | T2 自清：删 h_real 第 6 参与 _fix_blank_heading（search 中不可达的死代码）；
-                                   删 HEADING_FALLBACK/stored_heading 占位往返（简报/plan/spec 均未要求，且 BASE 的
-                                   heading 空串口径已与冻结参照逐字一致）；split_chunks/build/标题加成回到 BASE 语义；注释如实
+                                       删 HEADING_FALLBACK/stored_heading 占位往返（简报/plan/spec 均未要求，且 BASE 的
+                                       heading 空串口径已与冻结参照逐字一致）；split_chunks/build/标题加成回到 BASE 语义；注释如实
   2026-12-31 | qwen4-max | WorkBuddy | T2 评审 Minor：重建提示提为常量 REBUILD_NOTICE；本块新增行缩进对齐邻行；
-                                   connect() 缓存未命中时 PRAGMA 查 chunk 缺列 → DROP 三表 + init_schema 自愈
+                                       connect() 缓存未命中时 PRAGMA 查 chunk 缺列 → DROP 三表 + init_schema 自愈
 """
 
 import argparse
@@ -211,7 +211,7 @@ def split_chunks(text: str):
     空标题行（「##」「## 」「##\\t」）经 lstrip('# ') 后为空串 → 标题即空串，与冻结参照逐字一致；
     下游 build/search 全程按空串处理（空串无标题词、不计标题加成、父组聚合为 "\\n"+正文），口径不变。
     @修改记录
-  2026-12-31 | qwen4-max | WorkBuddy | T2：注释如实——空标题行块的标题即空串（与冻结参照逐字一致，不引入占位串）
+      2026-12-31 | qwen4-max | WorkBuddy | T2：注释如实——空标题行块的标题即空串（与冻结参照逐字一致，不引入占位串）
     """
     lines = text.splitlines()
     heads = [(i, l.strip()) for i, l in enumerate(lines) if l.startswith("## ")]
@@ -322,7 +322,7 @@ def init_schema(conn):
     检索时父组聚合直接拼接、免逐块 regex）。
     @修改记录
       2026-12-31 | qwen4-max | WorkBuddy | chunk 表加 doclen INTEGER NOT NULL DEFAULT 0（schema5）
-  2026-12-31 | qwen4-max | WorkBuddy | chunk 表加 body_ns/body_fl/body_low TEXT NOT NULL DEFAULT ''（schema6）
+      2026-12-31 | qwen4-max | WorkBuddy | chunk 表加 body_ns/body_fl/body_low TEXT NOT NULL DEFAULT ''（schema6）
     """
     conn.executescript(
         """
@@ -389,7 +389,7 @@ def build(mem_dir: Path, rebuild=False):
                                        增量清理已删除文件（mtime 自愈的删除分支）
       2026-12-31 | qwen4-max | WorkBuddy | build 侧 glob→stat 竞态硬化：FileNotFoundError 视为已删除跳过（同 search 型）
       2026-12-31 | qwen4-max | WorkBuddy | 移除末尾 conn.close() 以复用缓存连接（保留 commit）
-  2026-12-31 | qwen4-max | WorkBuddy | chunk INSERT 增落三小写域列：先 body.lower() 再去空白 / 扁平+strip / 原样（schema6）
+      2026-12-31 | qwen4-max | WorkBuddy | chunk INSERT 增落三小写域列：先 body.lower() 再去空白 / 扁平+strip / 原样（schema6）
     """
     mem_dir.mkdir(parents=True, exist_ok=True)
     conn = connect(mem_dir)
@@ -557,7 +557,7 @@ def _group_passes(agg_ns: str, agg_fl: str, agg_low: str, phrases, excludes) -> 
     @修改记录
       2026-12-31 | qwen4-max | WorkBuddy | 新建：父组粒度短语双通道/排除过滤
       2026-12-31 | qwen4-max | WorkBuddy | CJK 排除改去空白子串通道（对齐设计稿，跨换行拆字块可排除；仅算子路径）
-  2026-12-31 | qwen4-max | WorkBuddy | 改五参 (agg_ns, agg_fl, agg_low, phrases, excludes)：三小写域由 chunk 预计算列拼出，正文零 regex
+      2026-12-31 | qwen4-max | WorkBuddy | 改五参 (agg_ns, agg_fl, agg_low, phrases, excludes)：三小写域由 chunk 预计算列拼出，正文零 regex
     """
     for ph in phrases:
         pl = ph.lower()
@@ -597,8 +597,8 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
       2026-12-31 | qwen4-max | WorkBuddy | fix-round1：snippet 恢复分数降序 bodies 序（纯查询结果逐字节不变），l0 行序仅作短语/排除匹配聚合副本
       2026-12-31 | qwen4-max | WorkBuddy | 复用缓存连接（删 conn.close() 与显式 init_schema/重连）；
                                        posting/chunk 改 _in_chunks(900) 批量 IN 消 N+1，保持 scores 插入序与打分公式逐字不变
-  2026-12-31 | qwen4-max | WorkBuddy | chunk SELECT 扩三小写域列，parts 携带 (l0, body, ns, fl, low)；
-                                   父组聚合改小写域拼接 + _group_passes 五参；邻近加成用存储 body_low；bodies 分数序不动
+      2026-12-31 | qwen4-max | WorkBuddy | chunk SELECT 扩三小写域列，parts 携带 (l0, body, ns, fl, low)；
+                                       父组聚合改小写域拼接 + _group_passes 五参；邻近加成用存储 body_low；bodies 分数序不动
     """
     mem_dir = mem_dir or find_mem_dir()
     conn = connect(mem_dir)
