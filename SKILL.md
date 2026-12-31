@@ -65,6 +65,16 @@ python .workbuddy/tools/mem_search.py '综判 "全量覆盖"'          # 组合�
 4. **补标签**：`mem_tags.json` 加一行 `{"文件名": "关键词 …"}`（标签全部外置 json，脚本无内置表）。
 5. **验收**：`--rebuild` + selftest；给新专题补 2~3 条用例（query → 期望文件/标题），退出码 0 完成。
 
+## 性能与连接
+
+- **连接缓存**：`connect()` 按索引库规范化路径把连接放进模块级 `_CONN`，同进程内多次检索复用同一连接；`close_connections()` 逐个关闭并清空 `_CONN`，已注册 `atexit`，CLI 退出时自动释放，不留文件锁。
+- **测试纪律（写冒烟脚本必须遵守）**：用 `TemporaryDirectory` 或临时库跑测试时，`finally` 里先调 `ms.close_connections()`，再退出临时目录（仅把 `DB_OVERRIDE` 置空不释放连接，Windows 下库文件被锁、目录删不掉）；参照/旧版脚本可能没有这个函数，用 `getattr(参照模块, "close_connections", lambda: None)()` 防御。夹具若用外部连接改库，改完同样要 `commit` + `close`，并先 `close_connections()` 丢掉旧句柄。
+- **批量 SQL**：倒排词项与命中块都按 `_in_chunks(序列, 900)` 分批 `IN (…)` 取数（900 低于 SQLite 的 999 变量上限），消掉逐词、逐块各查一次的 N+1；打分公式、结果顺序与逐条查询一致。
+- **schema6 归一化预计算**：建库时把每块正文先 `lower()` 再派生三个小写域列 `body_ns`（去空白）、`body_fl`（单空格扁平）、`body_low`（原样小写）存进 `chunk` 表；检索时父组聚合直接拼接这些列，不再逐块做正则。口径固定为**先 lower 再归一化**——先拼再 lower 在希腊字母词尾 Σ 等跨块语境下与旧结果不等价，不得改成那种写法。
+- **`REBUILD_NOTICE`**：重建提示文案是模块级常量（`"⚠️ 索引结构或标签/别名已变更，自动全量重建索引……"`）。meta 里的 schema 版本或标签/别名指纹变化时打印它；测试断言引用 `ms.REBUILD_NOTICE`，不在测试里抄写字面串。
+- **索引库被外部改列/损坏时现在自动重建**：meta 版本号没变、但 `chunk` 表被外部删掉归一化列（或整表缺失）时，打开连接阶段用 `PRAGMA table_info(chunk)` 查出缺列，打印含 `REBUILD_NOTICE` 的提示、删掉 `chunk/posting/manifest` 三表并重建（旧行为是直接抛 `OperationalError: no such column`）；下一次检索自动全量重建。手工改过 `meta` 表或库文件本身仍建议 `--rebuild`。
+- **性能守卫**：`tests/smoke_perf.py <语料目录>` 在临时库新鲜建索引后跑 200 次混合查询并打印 avg/p50/p95/max/qps，p50 ≤ 40ms 才退出 0（宽松的机器守卫）；从含 `mem_testcases.json` 的目录运行。
+
 ## 维护
 
 - 新增专题 md 后，在 `mem_tags.json` 补一行 `{"文件名": "关键词 …"}`（标签全部外置 json，脚本无内置表；不补也有文件名+首标题兜底）。

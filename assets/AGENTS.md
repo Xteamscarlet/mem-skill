@@ -27,6 +27,7 @@ python .workbuddy/tools/mem_search_selftest.py             # 回归验收
 - 索引＝`.workbuddy/memory/*.md` 按 `##` 切块，库在 `.workbuddy/memory/.mem_index.sqlite`（可删，`--rebuild` 重建）。
 - 检索＝**BM25 稀疏打分 + 结构加成（标题×1.6 / 标签×1.25 / 文件名×1.15）+ 多关键词邻近加成 + 别名扩展**；装了 jieba 用真分词（没装回退 bigram）。**故意不用稠密语义向量**：记忆里全是精确专名（接口名/字段名/值集编码），语义向量会把不同口径的近义词糊到一起。
 - **自愈**：改 `mem_tags.json`/`mem_alias.json` 或升级 mem_search.py 后，检索时按 schema/指纹自动全量重建；专题 md 改动按 mtime 增量更新，无需手动 --rebuild。
+- **性能实现（不影响使用口径）**：索引库连接按路径缓存（`close_connections()` 释放，进程退出自动关闭），倒排与块表分批取数；schema6 建库时预计算正文小写域列（先 lower 再归一化），检索直接拼接。索引库被外部删列时打开连接即提示并自动重建；手工改过 meta 或库文件仍建议 `--rebuild`。
 - **续块合并**：超长块切出的「（续N）」命中按父标题合并成一条（结果标注「含 N 个续块」）。
 - 检索零命中 ≈ **记忆缺条**：此时在回复里明说「记忆缺条」，别硬编答案。
 
