@@ -7,8 +7,9 @@ avgdl 仅统计 doclen>0 的块（保旧「有倒排的块」统计域，零词�
 退出码：0 全过 / 1 有失败 / 2 参数问题。
 基线 schema4 的 chunk 表无 doclen 列 → 本测试必失败（红测）。
 @修改记录
-  2026-12-31 | qwen4-max | WorkBuddy | 新建：doclen 落表红测（逐 cid 全等 + 零词块 avgdl 新旧口径全等）
-"""
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：doclen 落表红测（逐 cid 全等 + 零词块 avgdl 新旧口径全等）
+      2026-12-31 | qwen4-max | WorkBuddy | 两处 DB_OVERRIDE 的 finally 均先调 ms.close_connections() 释放文件锁
+    """
 import sys
 import sqlite3
 import tempfile
@@ -101,6 +102,7 @@ def main():
         try:
             ms.build(corpus, rebuild=True)
         finally:
+            ms.close_connections()
             ms.DB_OVERRIDE = None
         ok &= check_doclen_equals_sum_tf(db1, "真实语料")
         ok &= check_avgdl_domain(db1, "真实语料")
@@ -131,6 +133,7 @@ def main():
             ok &= check_avgdl_domain(db2, "零词语料")
             res = ms.search("alpha", 5, None, zdir)
         finally:
+            ms.close_connections()
             ms.DB_OVERRIDE = None
         if not res:
             print("FAIL[零词语料]: 检索 alpha 无命中（零词块不应破坏检索）")

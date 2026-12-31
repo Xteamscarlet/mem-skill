@@ -6,8 +6,9 @@ stdlib 合成语料。拷到部署目录（与 mem_search.py 同目录）后运�
   python smoke_portability.py
 退出码：0 通过；1 失败。基线（内置表已空）应绿，属护栏测试。
 @修改记录
-  2026-12-31 | qwen4-max | WorkBuddy | 新建：可移植性护栏冒烟（内置表空断言 + 通用语料检索）
-"""
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：可移植性护栏冒烟（内置表空断言 + 通用语料检索）
+      2026-12-31 | qwen4-max | WorkBuddy | finally 中在 TemporaryDirectory 清理前调用 ms.close_connections() 释放文件锁
+    """
 import sys
 import tempfile
 from pathlib import Path
@@ -48,6 +49,7 @@ def main():
         try:
             res = ms.search("健康检查", 5, None, corpus)
         finally:
+            ms.close_connections()
             ms.DB_OVERRIDE = None
     if not res:
         print("FAIL: 通用语料检索无命中")

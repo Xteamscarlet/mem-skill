@@ -16,8 +16,9 @@
   2026-12-31 | qwen4-max | WorkBuddy | 新建：算子红测（合成语料覆盖全部边界性质 + CLI 回收）
   2026-12-31 | qwen4-max | WorkBuddy | fix-round1：连字符串改纯合成 alpha-beta-gamma、恒等串改 盘点 add（零专名）；
                                     补 snippet 分数序锚定续块判别断言
-  2026-12-31 | qwen4-max | WorkBuddy | T4 minors：补跨换行CJK排除断言 + split-notes 拆字合成块（TDD 先红）
-"""
+      2026-12-31 | qwen4-max | WorkBuddy | T4 minors：补跨换行CJK排除断言 + split-notes 拆字合成块（TDD 先红）
+      2026-12-31 | qwen4-max | WorkBuddy | finally 中在 TemporaryDirectory 清理前调用 ms.close_connections() 释放文件锁
+    """
 import subprocess
 import sys
 import tempfile
@@ -204,6 +205,7 @@ def main():
                 return g is not None and g["snippet"].startswith("后半段跨块短语")
             results.append(check("snippet分数序锚定续块", t_snippet_score_order))
         finally:
+            ms.close_connections()
             ms.DB_OVERRIDE = None
 
         # --- CLI parse_known_args：裸 -词 不被 argparse 拦截 exit 2 ---

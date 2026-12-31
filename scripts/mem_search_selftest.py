@@ -85,6 +85,7 @@ def main():
     """跑用例回归：--testcases 指定用例文件，兼容 file/files/head/head_not。
     @修改记录
       2026-12-31 | qwen4-max | WorkBuddy | need 改 file/files 并集；打印 .get 兜底；--testcases 贯穿 pick_suite
+      2026-12-31 | qwen4-max | WorkBuddy | 主流程与查询循环包 try/finally，退出前调用 ms.close_connections() 释放库锁
     """
     ap = argparse.ArgumentParser()
     ap.add_argument("--mem", default=None)
@@ -96,59 +97,62 @@ def main():
     a = ap.parse_args()
 
     ms.DB_OVERRIDE = a.db
-    mem_dir = ms.find_mem_dir(a.mem)
-    suite, cfg = pick_suite(mem_dir, a.suite, a.testcases)
-    if a.rebuild:
-        ms.build(mem_dir, rebuild=True)
+    try:
+        mem_dir = ms.find_mem_dir(a.mem)
+        suite, cfg = pick_suite(mem_dir, a.suite, a.testcases)
+        if a.rebuild:
+            ms.build(mem_dir, rebuild=True)
 
-    cases = cfg["cases"]
-    need = {f for c in cases for f in ([c.get("file")] + c.get("files", [])) if f}
-    missing = sorted(f for f in need if not (mem_dir / f).exists())
-    if missing:
-        print(f"⚠️ 套件 {suite} 引用的文件不存在：{missing}（相关用例会失败）")
+        cases = cfg["cases"]
+        need = {f for c in cases for f in ([c.get("file")] + c.get("files", [])) if f}
+        missing = sorted(f for f in need if not (mem_dir / f).exists())
+        if missing:
+            print(f"⚠️ 套件 {suite} 引用的文件不存在：{missing}（相关用例会失败）")
 
-    print(f"套件 {suite}  目录 {mem_dir}\n" + "-" * 78)
-    t0 = time.time()
-    ok = fail = known = 0
-    fails = []
-    for c in cases:
-        exp_file = c.get("file") or "/".join(c.get("files", []))
-        exp_head = c.get("head") or (f"不含{c['head_not']}" if c.get("head_not") else "")
-        res = ms.search(c["q"], c.get("n", 1), c.get("file") if c.get("strict_file") else None, mem_dir)
-        got = hit(res, c)
-        top = res[0] if res else None
-        brief = (f"{top['file']}:{top['l0']} {top['heading'][:26]} ({top['score']:.3f})"
-                 if top else "无命中")
-        if got:
-            if c.get("known_fail"):
-                known += 1
-                print(f"[已知失败但命中] {c['q']}  ->  {got['file']}:{got['l0']} {got['heading'][:26]}")
-            else:
-                ok += 1
-                print(f"[PASS {c.get('n',1)}] {c['q']:<28} -> {got['file']}:{got['l0']} {got['heading'][:30]}")
-        else:
-            if c.get("known_fail"):
-                known += 1
-                print(f"[已知失败] {c['q']:<28} -> 期望 {exp_file}/{exp_head}，实际 {brief}")
-            else:
-                fail += 1
-                fails.append((c, top))
-                print(f"[FAIL] {c['q']:<28} -> 期望 {exp_file}/{exp_head}，实际 {brief}")
-        if a.show_all and got:
-            print(f"        片段：{got['snippet'][:150]}")
-
-    total = ok + fail
-    rate = (ok / total * 100) if total else 0.0
-    print("-" * 78)
-    print(f"结论：通过 {ok} / 失败 {fail} / 已知缺条 {known}   准确率 {rate:.1f}%   耗时 {time.time()-t0:.2f}s")
-    if fails:
-        print("\n失败明细（含实际 top 返回，便于调权重或补记忆）：")
-        for c, top in fails:
+        print(f"套件 {suite}  目录 {mem_dir}\n" + "-" * 78)
+        t0 = time.time()
+        ok = fail = known = 0
+        fails = []
+        for c in cases:
             exp_file = c.get("file") or "/".join(c.get("files", []))
             exp_head = c.get("head") or (f"不含{c['head_not']}" if c.get("head_not") else "")
-            print(f"  · 「{c['q']}」期望 {exp_file} / 标题含「{exp_head}」")
-            print(f"    实际 top1：{top['file'] if top else '无'} / {top['heading'] if top else ''}")
-    return 1 if fail else 0
+            res = ms.search(c["q"], c.get("n", 1), c.get("file") if c.get("strict_file") else None, mem_dir)
+            got = hit(res, c)
+            top = res[0] if res else None
+            brief = (f"{top['file']}:{top['l0']} {top['heading'][:26]} ({top['score']:.3f})"
+                     if top else "无命中")
+            if got:
+                if c.get("known_fail"):
+                    known += 1
+                    print(f"[已知失败但命中] {c['q']}  ->  {got['file']}:{got['l0']} {got['heading'][:26]}")
+                else:
+                    ok += 1
+                    print(f"[PASS {c.get('n',1)}] {c['q']:<28} -> {got['file']}:{got['l0']} {got['heading'][:30]}")
+            else:
+                if c.get("known_fail"):
+                    known += 1
+                    print(f"[已知失败] {c['q']:<28} -> 期望 {exp_file}/{exp_head}，实际 {brief}")
+                else:
+                    fail += 1
+                    fails.append((c, top))
+                    print(f"[FAIL] {c['q']:<28} -> 期望 {exp_file}/{exp_head}，实际 {brief}")
+            if a.show_all and got:
+                print(f"        片段：{got['snippet'][:150]}")
+
+        total = ok + fail
+        rate = (ok / total * 100) if total else 0.0
+        print("-" * 78)
+        print(f"结论：通过 {ok} / 失败 {fail} / 已知缺条 {known}   准确率 {rate:.1f}%   耗时 {time.time()-t0:.2f}s")
+        if fails:
+            print("\n失败明细（含实际 top 返回，便于调权重或补记忆）：")
+            for c, top in fails:
+                exp_file = c.get("file") or "/".join(c.get("files", []))
+                exp_head = c.get("head") or (f"不含{c['head_not']}" if c.get("head_not") else "")
+                print(f"  · 「{c['q']}」期望 {exp_file} / 标题含「{exp_head}」")
+                print(f"    实际 top1：{top['file'] if top else '无'} / {top['heading'] if top else ''}")
+        return 1 if fail else 0
+    finally:
+        ms.close_connections()
 
 
 if __name__ == "__main__":

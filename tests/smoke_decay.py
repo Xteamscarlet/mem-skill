@@ -9,8 +9,9 @@ stdlib 合成语料、零项目专名。拷到部署目录（与 mem_search.py �
 组分数必须全等（无下限的 1/(1+k*n) 严格递减，分数必不同）。
 @修改记录
   2026-12-31 | qwen4-max | WorkBuddy | 新建：续块降权红测（超长泛词节 vs 精准短块排序断言）
-  2026-12-31 | qwen4-max | WorkBuddy | 注释如实（340 行=8 续块 factor≈0.5102 未触底）；补真正触底 0.5 用例
-"""
+      2026-12-31 | qwen4-max | WorkBuddy | 注释如实（340 行=8 续块 factor≈0.5102 未触底）；补真正触底 0.5 用例
+      2026-12-31 | qwen4-max | WorkBuddy | 两处 TemporaryDirectory 的 finally 均先调 ms.close_connections() 释放文件锁
+    """
 import re
 import sys
 import tempfile
@@ -75,6 +76,7 @@ def check_floor() -> bool:
         try:
             res = ms.search("库存 盘点", 5, None, corpus)
         finally:
+            ms.close_connections()
             ms.DB_OVERRIDE = None
     groups = {}
     for r in res:
@@ -104,6 +106,7 @@ def main():
         try:
             res = ms.search("库存 盘点", 5, None, corpus)
         finally:
+            ms.close_connections()
             ms.DB_OVERRIDE = None
     for r in res:
         print(f"  {r['score']:.4f}  {r['file']}  {r['heading']}")

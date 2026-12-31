@@ -85,6 +85,8 @@ def main():
                 print("FAIL: 未找到产生续块合并的纯关键词查询（语料/用例失效，测试本身不可信）")
                 ok = False
         finally:
+            ms_new.close_connections()
+            getattr(ms_ref, "close_connections", lambda: None)()
             ms_new.DB_OVERRIDE = None
             ms_ref.DB_OVERRIDE = None
     print("snippet 对照冒烟：" + ("全部通过" if ok else "有失败"))

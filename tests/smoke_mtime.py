@@ -6,8 +6,9 @@ stdlib 合成语料、零项目专名。拷到部署目录（与 mem_search.py �
 退出码：0 通过；1 失败。
 基线：search 只查 schema/指纹，mtime 增量是死代码 → 编辑用例必失败（红测）。
 @修改记录
-  2026-12-31 | qwen4-max | WorkBuddy | 新建：mtime 增量自愈红测（编辑/新增/删除三分支）
-"""
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：mtime 增量自愈红测（编辑/新增/删除三分支）
+      2026-12-31 | qwen4-max | WorkBuddy | finally 中在 TemporaryDirectory 清理前调用 ms.close_connections() 释放文件锁
+    """
 import os
 import sys
 import tempfile
@@ -83,6 +84,7 @@ def main():
             else:
                 print("PASS[删除]: 已删除文件的块不再命中")
         finally:
+            ms.close_connections()
             ms.DB_OVERRIDE = None
     print("mtime 增量自愈冒烟：" + ("全部通过" if ok else "有失败"))
     return 0 if ok else 1

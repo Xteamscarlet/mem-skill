@@ -31,6 +31,7 @@ def main():
     @修改记录
       2026-12-31 | qwen4-max | WorkBuddy | 跳过不在 baseline_scores 内的用例（兼容新增算子用例）
       2026-12-31 | qwen4-max | WorkBuddy | 去硬编码套件键改遍历全部套件；补 picked==len(baseline) 守卫（少检即 FAIL）
+      2026-12-31 | qwen4-max | WorkBuddy | finally 中在 TemporaryDirectory 清理前调用 ms.close_connections() 释放文件锁
     """
     if len(sys.argv) != 3:
         print("用法：python smoke_scores.py <baseline_scores.json> <corpus_dir>")
@@ -65,6 +66,7 @@ def main():
                     fail += 1
                     print(f"[FAIL] {q:<28} 期望 {expect}，实际 {got}")
         finally:
+            ms.close_connections()
             ms.DB_OVERRIDE = None
     # 守卫：12 条基线查询必须全被检到，少检即 FAIL（防护栏空心化）
     if picked != len(baseline["scores"]):

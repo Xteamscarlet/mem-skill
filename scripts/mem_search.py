@@ -40,9 +40,12 @@ jieba：可选依赖。装了用真分词（长中文串切词补 w: 项），�
   2026-12-31 | qwen4-max | WorkBuddy | 新增查询算子 parse_query（短语 "..." / 排除 -词 / OR，引号感知切组）；
                                         search 多组打分（每组 qraw 多重集）+ 父组聚合短语/排除过滤 + 组内 decay 后跨组 max；
                                         CLI parse_known_args 回收裸 -词；mtime glob→stat 间文件被删 FileNotFoundError 硬化
+  2026-12-31 | qwen4-max | WorkBuddy | 连接复用缓存（_CONN/close_connections/atexit）+ schema_version 命中跳过 init_schema；
+                                       移除重复 conn.close() 与冗余 init_schema；posting/chunk 改 _in_chunks(900) 批量 IN 消 N+1
 """
 
 import argparse
+import atexit
 import hashlib
 import json
 import math
@@ -80,6 +83,7 @@ RE_CJK = re.compile(r"[\u4e00-\u9fa5]+")
 RE_CONT = re.compile(r"（续\d+）$")  # 续块标题后缀，检索结果按父标题归并
 
 W_ASCII, W_WORD, W_BIGRAM, W_CHAR, W_ALIAS = 3.0, 2.0, 1.0, 0.3, 0.6
+_CONN = {}  # 索引库连接缓存：{str(Path(db_path).resolve()): sqlite3.Connection}
 
 
 def find_mem_dir(explicit=None) -> Path:
@@ -226,14 +230,56 @@ def split_chunks(text: str):
     return out
 
 
-def connect(mem_dir: Path):
-    """打开索引库。DB_OVERRIDE 非空时写到指定路径（用于零污染试跑）。"""
-    p = Path(DB_OVERRIDE) if DB_OVERRIDE else mem_dir / ".mem_index.sqlite"
-    return sqlite3.connect(p)
-
-
 def db_path(mem_dir: Path) -> Path:
     return Path(DB_OVERRIDE) if DB_OVERRIDE else mem_dir / ".mem_index.sqlite"
+
+
+def connect(mem_dir: Path):
+    """打开索引库（按规范化路径缓存复用连接）。DB_OVERRIDE 非空时写到指定路径（用于零污染试跑）。
+    首次打开时读 meta.schema_version：已存在且等于 SCHEMA_VERSION 时跳过 init_schema，
+    空库/未建表（OperationalError）或版本不符时才调用 init_schema 兜底。
+    @修改记录
+      2026-12-31 | qwen4-max | WorkBuddy | 新增 _CONN 连接复用缓存 + schema_version 命中跳过 init_schema
+    """
+    key = str(Path(db_path(mem_dir)).resolve())
+    conn = _CONN.get(key)
+    if conn is not None:
+        return conn
+    conn = sqlite3.connect(db_path(mem_dir))
+    try:
+        row = conn.execute("SELECT v FROM meta WHERE k='schema_version'").fetchone()
+        ver = row[0] if row else None
+    except sqlite3.OperationalError:
+        ver = None
+    if ver != SCHEMA_VERSION:
+        init_schema(conn)
+    _CONN[key] = conn
+    return conn
+
+
+def close_connections():
+    """关闭并清空全部缓存的索引库连接（必须清空 _CONN 键，防复用已关闭连接报 ProgrammingError）。
+    @修改记录
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：逐个关闭并清空 _CONN 缓存连接（供 atexit 与测试 harness 调用）
+    """
+    for c in list(_CONN.values()):
+        try:
+            c.close()
+        except Exception:
+            pass
+    _CONN.clear()
+
+
+atexit.register(close_connections)
+
+
+def _in_chunks(items, size=900):
+    """把序列按上限 size 连续切片，供 SQL IN (?,...) 分批查询（默认 900 低于 SQLite 999 变量上限）。
+    @修改记录
+      2026-12-31 | qwen4-max | WorkBuddy | 新建：SQL IN 分批切片辅助（默认 900）
+    """
+    for i in range(0, len(items), size):
+        yield items[i:i + size]
 
 
 def init_schema(conn):
@@ -281,17 +327,17 @@ def write_meta(conn, key, val):
 
 
 def maybe_rebuild(conn, mem_dir):
-    """schema 版本或标签/别名指纹变化 → 自动全量重建，返回新的 conn。
+    """schema 版本或标签/别名指纹变化 → 自动全量重建，返回复用的 conn。
     @修改记录
       2026-12-24 | Xing4.1-Preview | WorkBuddy | 新建：改 mem_tags.json / 升级脚本不再静默用旧库
+      2026-12-31 | qwen4-max | WorkBuddy | 复用缓存连接：删 conn.close() 与重连，同连接 build(rebuild=True) 后返回原 conn
     """
     if read_meta(conn, "schema_version") == SCHEMA_VERSION and \
             read_meta(conn, "tags_hash") == source_fingerprint():
         return conn
     print("⚠️ schema/标签/别名已变更，自动全量重建索引……")
-    conn.close()
     build(mem_dir, rebuild=True)
-    return connect(mem_dir)
+    return conn
 
 
 def build(mem_dir: Path, rebuild=False):
@@ -303,6 +349,7 @@ def build(mem_dir: Path, rebuild=False):
       2026-12-31 | qwen4-max | WorkBuddy | rebuild 改 DROP 三表再 init_schema；chunk 落 doclen=sum(tf_map)；
                                        增量清理已删除文件（mtime 自愈的删除分支）
       2026-12-31 | qwen4-max | WorkBuddy | build 侧 glob→stat 竞态硬化：FileNotFoundError 视为已删除跳过（同 search 型）
+      2026-12-31 | qwen4-max | WorkBuddy | 移除末尾 conn.close() 以复用缓存连接（保留 commit）
     """
     mem_dir.mkdir(parents=True, exist_ok=True)
     conn = connect(mem_dir)
@@ -355,7 +402,6 @@ def build(mem_dir: Path, rebuild=False):
     conn.commit()
     total = conn.execute("SELECT COUNT(*) FROM chunk").fetchone()[0]
     print(f"索引完成：更新 {added} 个文件，跳过 {skipped} 个未变文件；共 {total} 块 -> {db_path(mem_dir)}")
-    conn.close()
 
 
 def query_terms(q: str, alias: dict) -> dict:
@@ -498,17 +544,15 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
       2026-12-31 | qwen4-max | WorkBuddy | 多组算子检索（每组 qraw 多重集 + 父组聚合短语/排除过滤 + 组内 decay 后跨组 max）；
                                        mtime glob→stat 间文件被删 FileNotFoundError 硬化（视为已删除）
       2026-12-31 | qwen4-max | WorkBuddy | fix-round1：snippet 恢复分数降序 bodies 序（纯查询结果逐字节不变），l0 行序仅作短语/排除匹配聚合副本
+      2026-12-31 | qwen4-max | WorkBuddy | 复用缓存连接（删 conn.close() 与显式 init_schema/重连）；
+                                       posting/chunk 改 _in_chunks(900) 批量 IN 消 N+1，保持 scores 插入序与打分公式逐字不变
     """
     mem_dir = mem_dir or find_mem_dir()
     conn = connect(mem_dir)
-    init_schema(conn)
     if not db_path(mem_dir).exists() or conn.execute("SELECT COUNT(*) FROM chunk").fetchone()[0] == 0:
-        conn.close()
         build(mem_dir, rebuild=True)
-        conn = connect(mem_dir)
-        init_schema(conn)
     conn = maybe_rebuild(conn, mem_dir)
-    # mtime 增量自愈：manifest 与磁盘 md 比对（修改/新增/删除），有变化增量更新后重读连接；
+    # mtime 增量自愈：manifest 与磁盘 md 比对（修改/新增/删除），有变化即增量更新；
     # 容差与 build 的跳过判据一致（<1s 视为未变）；schema/指纹仍由 maybe_rebuild 管。
     # glob→stat 间文件可能被删，stat 抛 FileNotFoundError 时视为已删除（跳过该文件）。
     disk = {}
@@ -521,13 +565,9 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
             continue
     seen = {r[0]: r[1] for r in conn.execute("SELECT file, mtime FROM manifest")}
     if set(disk) != set(seen) or any(abs(disk[f] - seen[f]) >= 1 for f in disk):
-        conn.close()
         build(mem_dir, rebuild=False)
-        conn = connect(mem_dir)
-        init_schema(conn)
     groups = parse_query(q)
     if not groups:
-        conn.close()
         return []
     n_docs = conn.execute("SELECT COUNT(*) FROM chunk").fetchone()[0] or 1
     alias = load_alias()
@@ -550,21 +590,37 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
         qraw = [t[2:] for t in qt if t[:2] in ("w:", "a:", "b:")]  # 每组自己的多重集，不去重
         all_qraw.extend(qraw)
         scores = {}
-        for t, qw in qt.items():
-            rows = conn.execute("SELECT cid, tf FROM posting WHERE term=?", (t,)).fetchall()
-            if not rows:
-                continue
-            idf = math.log(1.0 + (n_docs - len(rows) + 0.5) / (len(rows) + 0.5))
-            for cid, tf in rows:
-                if cand is not None and cid not in cand:
+        terms = list(qt.keys())
+        if terms:
+            rows_by_term = {t: [] for t in terms}
+            for batch in _in_chunks(terms, 900):
+                ph = ",".join("?" * len(batch))
+                for term, cid, tf in conn.execute(
+                        f"SELECT term, cid, tf FROM posting WHERE term IN ({ph})", tuple(batch)):
+                    rows_by_term[term].append((cid, tf))
+            for t, qw in qt.items():
+                rows = rows_by_term[t]
+                if not rows:
                     continue
-                norm = tf + K1 * (1.0 - B + B * doclen.get(cid, avgdl) / avgdl)
-                scores[cid] = scores.get(cid, 0.0) + qw * idf * tf * (K1 + 1) / norm
-        if not scores:
+                rows.sort()  # 按 cid 升序排列，对齐旧版 PRIMARY KEY(term, cid) 扫描序
+                idf = math.log(1.0 + (n_docs - len(rows) + 0.5) / (len(rows) + 0.5))
+                for cid, tf in rows:
+                    if cand is not None and cid not in cand:
+                        continue
+                    norm = tf + K1 * (1.0 - B + B * doclen.get(cid, avgdl) / avgdl)
+                    scores[cid] = scores.get(cid, 0.0) + qw * idf * tf * (K1 + 1) / norm
+        ids = list(scores.keys())
+        if not ids:
             continue
+        rows_map = {}
+        for batch in _in_chunks(ids, 900):
+            ph = ",".join("?" * len(batch))
+            for row in conn.execute(
+                    f"SELECT id, file, heading, l0, l1, body, tags FROM chunk WHERE id IN ({ph})", tuple(batch)):
+                rows_map[row[0]] = row[1:]
         scored = []
         for cid, d in scores.items():
-            row = conn.execute("SELECT file, heading, l0, l1, body, tags FROM chunk WHERE id=?", (cid,)).fetchone()
+            row = rows_map.get(cid)
             if not row:
                 continue
             f, head, l0, l1, body, tags = row
@@ -609,7 +665,6 @@ def search(q: str, k=5, only_file=None, mem_dir=None):
                 continue
             if key not in cross or gg["score"] > cross[key]["score"]:
                 cross[key] = gg
-    conn.close()
     if not cross:
         return []
     ranked = sorted(cross.values(), key=lambda g: g["score"], reverse=True)
@@ -652,6 +707,7 @@ def main():
     @修改记录
       2026-12-31 | qwen4-max | WorkBuddy | parse_args→parse_known_args，未知 -词 回收进 query
       2026-12-31 | qwen4-max | WorkBuddy | 注释示例 -CDATA 改 -zzqqxx（零行为变化，去项目专名示例）
+      2026-12-31 | qwen4-max | WorkBuddy | --stats 路径复用缓存连接，移除冗余 init_schema 与 conn.close()（atexit 统一关闭）
     """
     ap = argparse.ArgumentParser()
     ap.add_argument("query", nargs="*", help="检索关键词")
@@ -680,13 +736,11 @@ def main():
             print("尚未建索引，先跑 --rebuild")
             return
         conn = connect(mem_dir)
-        init_schema(conn)
         for f, m, n in conn.execute("SELECT file, mtime, chunks FROM manifest ORDER BY file"):
             print(f"{n:3d} 块  {time.strftime('%Y-%m-%d %H:%M', time.localtime(m))}  {f}")
         tot = conn.execute("SELECT COUNT(*) FROM chunk").fetchone()[0]
         pt = conn.execute("SELECT COUNT(*) FROM posting").fetchone()[0]
         print(f"合计 {tot} 块 / {pt} 条倒排")
-        conn.close()
         return
 
     q = " ".join(a.query).strip()
